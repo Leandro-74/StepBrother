@@ -284,16 +284,16 @@ Requirements:
 Suggested commands:
 
 ```
-scanner list
-scanner add <uri-or-ip>               # manual addition when mDNS is blocked
-scanner trust <device>                # inspects and trusts the TLS certificate (TOFU)
-scanner capabilities <device>
-scanner scan --device <id> --source adf --duplex --dpi 300 --format pdf --out file.pdf
-scanner jobs
-scanner job <id>
-scanner cancel <id>
-scanner serve
-scanner doctor
+stepbrother list
+stepbrother add <uri-or-ip>               # manual addition when mDNS is blocked
+stepbrother trust <device>                # inspects and trusts the TLS certificate (TOFU)
+stepbrother capabilities <device>
+stepbrother scan --device <id> --source adf --duplex --dpi 300 --format pdf --out file.pdf
+stepbrother jobs
+stepbrother job <id>
+stepbrother cancel <id>
+stepbrother serve
+stepbrother doctor
 ```
 
 The CLI must be useful both for manual use and for scripts and automations, with support for JSON output (`--json`).
@@ -464,30 +464,30 @@ Since the project is network-focused and does not require native OS driver bindi
 
 ```
 crates/
-├── scanner-core/          # models, traits, state machine, errors, storage, discovery
-├── scanner-escl/          # eSCL/AirScan adapter + mock server for tests
-├── scanner-api/           # HTTP server (axum), OpenAPI, authentication, SSE
-└── scanner-cli/           # CLI (validates the core and the API)
+├── stepbrother-core/  # models, traits, state machine, errors, storage, discovery
+├── stepbrother-escl/  # eSCL/AirScan adapter + mock server for tests
+├── stepbrother-api/   # HTTP server (axum), OpenAPI, authentication, SSE
+└── stepbrother-cli/   # CLI (validates the core and the API)
 ```
 
 **Planned expansion (M3+):**
 
 ```
 crates/
-├── scanner-gui/           # Windows/Linux desktop application (M3)
-├── scanner-wsd/           # WSD/WS-Scan adapter (M4)
-└── scanner-ipp/           # IPP Scan adapter (M4)
+├── stepbrother-gui/   # Windows/Linux desktop application (M3)
+├── stepbrother-wsd/   # WSD/WS-Scan adapter (M4)
+└── stepbrother-ipp/   # IPP Scan adapter (M4)
 ```
 
 Dependency rules:
 
-* `scanner-core` does not depend on HTTP, GUI or CLI.
+* `stepbrother-core` does not depend on HTTP, GUI or CLI.
 
-* Adapters depend on `scanner-core` and on their own protocol libraries.
+* Adapters depend on `stepbrother-core` and on their own protocol libraries.
 
-* `scanner-api` and `scanner-cli` depend on the core.
+* `stepbrother-api` and `stepbrother-cli` depend on the core.
 
-* `scanner-gui` consumes the local API.
+* `stepbrother-gui` consumes the local API.
 
 * The core knows no vendor details.
 
@@ -759,7 +759,7 @@ Use Problem Details (RFC 9457):
 
 Typical flow:
 
-1. Discover `_uscan._tcp` and `_uscans._tcp` via mDNS (or use a URI added manually via `scanner add`).
+1. Discover `_uscan._tcp` and `_uscans._tcp` via mDNS (or use a URI added manually via `stepbrother add`).
 
 2. If HTTPS with a self-signed certificate, check the trusted fingerprint (TOFU) or return `TlsUntrustedCertificate`.
 
@@ -831,7 +831,7 @@ If a network device does not offer a standard protocol:
 
 ### 10.3 Error handling
 
-* **Scanner offline / mDNS failure:** offer reconnection, network diagnostics (`scanner doctor`) and manual addition by IP.
+* **Scanner offline / mDNS failure:** offer reconnection, network diagnostics (`stepbrother doctor`) and manual addition by IP.
 
 * **Paper jam / empty ADF / cover open:** show specific instruction based on the error taxonomy and allow resuming.
 
@@ -881,7 +881,7 @@ If a network device does not offer a standard protocol:
 
 ### M0 — Research and proof of concept (Immediate start guide)
 
-* Create a minimal workspace (`scanner-core`, `scanner-escl`, `scanner-cli`).
+* Create a minimal workspace (`stepbrother-core`, `stepbrother-escl`, `stepbrother-cli`).
 
 * Validate eSCL/AirScan on the network printer (testing mDNS discovery and direct IP connection between Wi-Fi and cable, both HTTP and HTTPS/TOFU).
 
@@ -931,7 +931,7 @@ If a network device does not offer a standard protocol:
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| mDNS multicast blocked between Wi-Fi and Ethernet | High | Native support for manual addition by IP (`scanner add`) + persistent cache + diagnostics in `scanner doctor`. |
+| mDNS multicast blocked between Wi-Fi and Ethernet | High | Native support for manual addition by IP (`stepbrother add`) + persistent cache + diagnostics in `stepbrother doctor`. |
 | Network protocol fragmentation | High | Start with eSCL; isolated adapters; compatibility matrix. |
 | Self-signed certificates on the network | High | Support for `_uscans._tcp` with TOFU policy and local pinning per device. |
 | Large files in ADF | Medium | End-to-end streaming in the trait and the API; atomic writes. |
@@ -952,8 +952,8 @@ If a network device does not offer a standard protocol:
 
 ```rust
 use futures_util::StreamExt;
-use scanner_core::{ColorMode, ScanRequest, ScanSource, ScannerBackend};
-use scanner_escl::EsclBackend;
+use stepbrother_core::{ColorMode, ScanRequest, ScanSource, ScannerBackend};
+use stepbrother_escl::EsclBackend;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
