@@ -12,7 +12,7 @@
 
 ## About
 
-StepBrother is a local-first tool for network scanners. It gives users a simple command-line and desktop experience, and gives developers a reusable Rust library and a local HTTP API.
+StepBrother is a local-first tool for network scanners. It offers users a simple command-line and desktop experience, and gives developers a reusable Rust library and a local HTTP API.
 
 The project starts with eSCL/AirScan because it is the most common open protocol on network scanners. WSD/WS-Scan and IPP Scan are planned for later milestones.
 
@@ -65,7 +65,7 @@ The command prints the available subcommands. At this stage, `doctor` prints the
 
 1. Build the workspace with `cargo build --workspace`.
 2. Run `cargo run -p stepbrother-cli -- doctor`.
-3. Check the printed version and development stage.
+3. Review the printed version and development stage.
 
 ### Options
 
