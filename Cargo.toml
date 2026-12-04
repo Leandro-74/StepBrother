@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/stepbrother-core",
+    "crates/stepbrother-escl",
+    "crates/stepbrother-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Leandro-74/StepBrother"
+homepage = "https://github.com/Leandro-74/StepBrother"
+authors = ["StepBrother contributors"]
+keywords = ["scanner", "escl", "airscan", "scanning"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2.0"

@@ -1,0 +1,23 @@
+/target/
+**/*.rs.bk
+
+# Local runtime data
+/data/
+/.stepbrother/
+
+# Environment and logs
+.env
+.env.*
+!.env.example
+*.log
+
+# Tooling
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
