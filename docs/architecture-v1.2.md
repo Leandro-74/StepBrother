@@ -959,7 +959,7 @@ use tokio::io::AsyncWriteExt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let backend = EsclBackend::from_uri("http://192.168.1.50/eSCL")?;
+    let backend = EsclBackend::from_uri("http://192.0.2.50/eSCL")?;
 
     let capabilities = backend.capabilities().await?;
     println!("sources: {:?}", capabilities.sources);
