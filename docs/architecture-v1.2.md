@@ -1,294 +1,294 @@
-# Relatório de concepção — ferramenta open source em Rust para digitalização e controle de scanners
+# Design report — open source Rust tool for document scanning and scanner control
 
-**Versão:** 1.2 (Ajuste de escopo: Rede-only, Windows & Linux)
+**Version:** 1.2 (Scope adjustment: Network-only, Windows & Linux)
 
-**Data:** 04/12/2026
+**Date:** 04/12/2026
 
-**Status:** guia de arquitetura e produto
+**Status:** architecture and product guide
 
-**Público:** desenvolvedores, mantenedores e integradores
+**Audience:** developers, maintainers and integrators
 
-## 1. Resumo executivo
+## 1. Executive summary
 
-A ferramenta proposta é uma aplicação open source, escrita em Rust, para descobrir, controlar e operar scanners de documentos em rede local. Ela nasce como substituta de aplicativos proprietários de fabricantes, mas seu núcleo não é um aplicativo fechado: é uma **biblioteca reutilizável**, acompanhada de uma **API local** e de interfaces prontas (CLI e GUI).
+The proposed tool is an open source application, written in Rust, to discover, control and operate document scanners on the local network. It starts as a replacement for proprietary vendor applications, but its core is not a closed application: it is a **reusable library**, accompanied by a **local API** and ready-made interfaces (CLI and GUI).
 
-O princípio central é separar o **domínio de digitalização** dos **protocolos de cada fabricante**. A aplicação consome uma abstração estável (`ScannerBackend`) baseada em streaming, e os adaptadores concretos implementam protocolos de rede como eSCL/AirScan, WSD/WS-Scan e IPP Scan. Assim, outras aplicações podem usar a mesma estrutura de comunicação sem reimplementar o controle do equipamento.
+The central principle is to separate the **scanning domain** from **vendor protocols**. The application consumes a stable abstraction (`ScannerBackend`) based on streaming, and the concrete adapters implement network protocols such as eSCL/AirScan, WSD/WS-Scan and IPP Scan. This way, other applications can use the same communication structure without reimplementing device control.
 
-A construção do produto segue uma ordem incremental:
+Product construction follows an incremental order:
 
-1. **Núcleo Rust** com modelos, máquina de estados de trabalhos, descoberta em rede, armazenamento em streaming e taxonomia de erros.
+1. **Rust core** with models, job state machine, network discovery, streaming storage and error taxonomy.
 
-2. **Adaptador eSCL/AirScan** como primeira implementação, por ser o protocolo aberto mais difundido em scanners de rede.
+2. **eSCL/AirScan adapter** as the first implementation, because it is the most widespread open protocol on network scanners.
 
-3. **CLI** para validar o núcleo em hardware real desde o início.
+3. **CLI** to validate the core on real hardware from the start.
 
-4. **API HTTP local** versionada, com OpenAPI, autenticação local e suporte completo a montagem de documentos.
+4. **Versioned local HTTP API**, with OpenAPI, local authentication and full document assembly support.
 
-5. **GUI desktop** consumindo a mesma API local (em modo embarcado ou cliente), garantindo paridade de recursos.
+5. **Desktop GUI** consuming the same local API (embedded or client mode), ensuring feature parity.
 
-6. **Adaptadores de rede adicionais** (WSD/WS-Scan e IPP Scan) somente depois que o caminho principal estiver estável.
+6. **Additional network adapters** (WSD/WS-Scan and IPP Scan) only after the main path is stable.
 
-O produto é local-first: sem nuvem, sem telemetria, sem conta obrigatória e sem dependência de serviços externos em tempo de execução.
+The product is local-first: no cloud, no telemetry, no mandatory account and no dependency on external services at runtime.
 
-## 2. Contexto e problema
+## 2. Context and problem
 
-Aplicativos de fabricante costumam ser fechados, específicos de plataforma, centrados em uma interface gráfica e pouco automatizáveis. Em muitos casos:
+Vendor applications are usually closed, platform-specific, centered on a graphical interface and hard to automate. In many cases they:
 
-* exigem conta, nuvem ou conexão com a internet;
+* require an account, cloud or internet connection;
 
-* não expõem uma API local reutilizável;
+* do not expose a reusable local API;
 
-* dificultam fluxos repetitivos, integração com outros programas e operação em lote;
+* hinder repetitive workflows, integration with other programs and batch operation;
 
-* dependem de drivers ou bibliotecas proprietárias;
+* depend on proprietary drivers or libraries;
 
-* mudam de comportamento entre versões e modelos;
+* change behavior between versions and models;
 
-* não documentam o protocolo de comunicação;
+* do not document the communication protocol;
 
-* tratam o scanner como um acessório de um aplicativo, não como um dispositivo programável.
+* treat the scanner as an accessory of an application, not as a programmable device.
 
-O objetivo desta ferramenta é tratar o scanner como um **recurso de rede local com contrato estável**. O usuário final ganha um aplicativo funcional; o desenvolvedor ganha uma biblioteca e uma API para integrar a digitalização em outros fluxos.
+The goal of this tool is to treat the scanner as a **local network resource with a stable contract**. The end user gets a working application; the developer gets a library and an API to integrate scanning into other workflows.
 
-## 3. Objetivos e não objetivos
+## 3. Goals and non-goals
 
-### 3.1 Objetivos
+### 3.1 Goals
 
-* Descobrir scanners disponíveis na rede local (HTTP e HTTPS) entre interfaces cabeadas e Wi-Fi.
+* Discover scanners available on the local network (HTTP and HTTPS) across wired and Wi-Fi interfaces.
 
-* Consultar capacidades reais do equipamento antes de iniciar um trabalho.
+* Query the device's real capabilities before starting a job.
 
-* Configurar origem, resolução, modo de cor, duplex, tamanho de página e formato de saída.
+* Configure source, resolution, color mode, duplex, page size and output format.
 
-* Executar digitalizações simples, em lote e com múltiplas páginas via streaming.
+* Run simple, batch and multi-page scans via streaming.
 
-* Acompanhar o progresso, cancelar trabalhos e recuperar resultados sem carregar lotes inteiros em memória.
+* Track progress, cancel jobs and retrieve results without loading entire batches into memory.
 
-* Montar documentos com várias páginas, permitindo revisar, reordenar, excluir e girar páginas.
+* Assemble multi-page documents, allowing pages to be reviewed, reordered, deleted and rotated.
 
-* Salvar em PDF, JPEG, PNG ou TIFF, preservando ao máximo os bytes originais produzidos pelo scanner.
+* Save as PDF, JPEG, PNG or TIFF, preserving as much as possible the original bytes produced by the scanner.
 
-* Oferecer uma API HTTP local versionada, com documentação OpenAPI.
+* Provide a versioned local HTTP API with OpenAPI documentation.
 
-* Oferecer uma biblioteca Rust com API assíncrona e sem dependência de GUI.
+* Provide a Rust library with an async API and no GUI dependency.
 
-* Funcionar offline (apenas LAN local) e sem telemetria.
+* Work offline (local LAN only) and without telemetry.
 
-* Ser multiplataforma: **Windows e Linux**.
+* Be cross-platform: **Windows and Linux**.
 
-* Permitir adaptadores de protocolo isolados e testáveis.
+* Allow isolated, testable protocol adapters.
 
-* Ter instalação portátil no Windows, sem privilégios de administrador.
+* Have a portable installation on Windows, without administrator privileges.
 
-### 3.2 Não objetivos
+### 3.2 Non-goals
 
-* **Protocolos USB (SANE/WIA/etc.) e drivers locais:** o escopo é estritamente focado em scanners acessíveis via rede (TCP/IP).
+* **USB protocols (SANE/WIA/etc.) and local drivers:** the scope is strictly focused on scanners reachable over the network (TCP/IP).
 
-* **Suporte a macOS:** o projeto foca exclusivamente em Windows e Linux.
+* **macOS support:** the project focuses exclusively on Windows and Linux.
 
-* OCR, classificação documental, extração de campos, heurísticas próprias de análise de qualidade ou gestão de acervo. Essas responsabilidades pertencem às aplicações consumidoras.
+* OCR, document classification, field extraction, proprietary quality-analysis heuristics or archive management. These responsibilities belong to consuming applications.
 
-* Impressão. O foco é digitalização; funções de impressão podem existir apenas como diagnóstico do equipamento, se fizerem parte do mesmo protocolo.
+* Printing. The focus is scanning; printing functions may exist only as device diagnostics, if they are part of the same protocol.
 
-* Assinatura digital, certificação ou carimbo de documentos.
+* Digital signing, certification or stamping of documents.
 
-* Sincronização em nuvem, contas de usuário ou colaboração remota.
+* Cloud synchronization, user accounts or remote collaboration.
 
-* Contornar autenticação, TLS pinning ou proteções técnicas de aplicativos de fabricante.
+* Bypassing authentication, TLS pinning or technical protections of vendor applications.
 
-* Substituir drivers de impressão do sistema operacional.
+* Replacing operating system print drivers.
 
-* Ser um serviço multiusuário de rede. A API é local por padrão; exposição em LAN é opcional e controlada.
+* Being a multi-user network service. The API is local by default; LAN exposure is optional and controlled.
 
-## 4. Personas e casos de uso
+## 4. Personas and use cases
 
 ### 4.1 Personas
 
-* **Usuário final:** quer digitalizar documentos pela rede com poucos cliques, revisar páginas e salvar um PDF.
+* **End user:** wants to scan documents over the network with a few clicks, review pages and save a PDF.
 
-* **Desenvolvedor integrador:** quer chamar uma biblioteca Rust ou uma API local para digitalizar sem conhecer o protocolo do scanner.
+* **Integrator developer:** wants to call a Rust library or a local API to scan without knowing the scanner protocol.
 
-* **Automação/script:** quer executar digitalizações em lote, com configurações fixas, a partir de uma CLI ou de um serviço.
+* **Automation/script:** wants to run batch scans with fixed settings from a CLI or a service.
 
-* **Suporte/diagnóstico:** precisa identificar modelo, capacidades, status e erros de comunicação na rede.
+* **Support/diagnostics:** needs to identify model, capabilities, status and communication errors on the network.
 
-### 4.2 Casos de uso principais
+### 4.2 Main use cases
 
-1. Descobrir scanners na rede local e escolher um dispositivo.
+1. Discover scanners on the local network and choose a device.
 
-2. Digitalizar uma única página no vidro (flatbed) e salvar em PDF.
+2. Scan a single page on the glass (flatbed) and save it as PDF.
 
-3. Digitalizar um lote no alimentador (ADF), incluindo frente e verso.
+3. Scan a batch from the feeder (ADF), including front and back.
 
-4. Digitalizar página a página, anexando cada página a um documento em montagem.
+4. Scan page by page, appending each page to a document being assembled.
 
-5. Revisar miniaturas, reordenar, girar e excluir páginas antes de salvar.
+5. Review thumbnails, reorder, rotate and delete pages before saving.
 
-6. Repetir uma digitalização com um preset salvo.
+6. Repeat a scan with a saved preset.
 
-7. Integrar a digitalização em outro programa por API HTTP.
+7. Integrate scanning into another program via HTTP API.
 
-8. Executar um trabalho em lote por CLI, sem interface gráfica.
+8. Run a batch job from the CLI, without a graphical interface.
 
-9. Diagnosticar por que um scanner não aparece na rede (ex: roteamento entre Wi-Fi/cabo, firewall) ou por que um trabalho falhou.
+9. Diagnose why a scanner does not appear on the network (e.g. routing between Wi-Fi/cable, firewall) or why a job failed.
 
-## 5. Requisitos funcionais
+## 5. Functional requirements
 
-### 5.1 Descoberta de dispositivos
+### 5.1 Device discovery
 
-* Descoberta automática por mDNS/DNS-SD, incluindo `_uscan._tcp` (HTTP) e `_uscans._tcp` (HTTPS) usados por eSCL/AirScan.
+* Automatic discovery via mDNS/DNS-SD, including `_uscan._tcp` (HTTP) and `_uscans._tcp` (HTTPS) used by eSCL/AirScan.
 
-* Descoberta por SSDP/WSD, quando aplicável.
+* Discovery via SSDP/WSD, when applicable.
 
-* Inclusão manual por endereço IP, hostname ou URI (essencial para redes onde o multicast mDNS não atravessa entre Wi-Fi e Ethernet).
+* Manual addition by IP address, hostname or URI (essential for networks where mDNS multicast does not cross between Wi-Fi and Ethernet).
 
-* Listagem com nome amigável, modelo, fabricante, endereço IP/URI, política TLS e status.
+* Listing with friendly name, model, manufacturer, IP address/URI, TLS policy and status.
 
-* Atualização manual e periódica da lista.
+* Manual and periodic refresh of the list.
 
-* Cache de dispositivos conhecidos, com possibilidade de remover entradas.
+* Cache of known devices, with the ability to remove entries.
 
-* Diagnóstico claro quando a descoberta automática não funciona (ex: firewall do Windows/Linux, isolamento de cliente Wi-Fi/AP isolation).
+* Clear diagnostics when automatic discovery does not work (e.g. Windows/Linux firewall, Wi-Fi client isolation/AP isolation).
 
-### 5.2 Capacidades do equipamento
+### 5.2 Device capabilities
 
-Antes de iniciar um trabalho, a ferramenta deve consultar e normalizar:
+Before starting a job, the tool must query and normalize:
 
-* origens disponíveis: flatbed, ADF simplex, ADF duplex;
+* available sources: flatbed, ADF simplex, ADF duplex;
 
-* resoluções suportadas;
+* supported resolutions;
 
-* modos de cor: cor, escala de cinza, preto e branco;
+* color modes: color, grayscale, black and white;
 
-* tamanhos de página e áreas de digitalização;
+* page sizes and scan areas;
 
-* formatos de saída suportados;
+* supported output formats;
 
-* quantidade máxima de páginas por trabalho, quando informada;
+* maximum number of pages per job, when reported;
 
-* opções de compressão e qualidade;
+* compression and quality options;
 
-* recursos opcionais **nativos do equipamento**, como detecção de página em branco, correção de inclinação ou remoção de bordas (ativados apenas se anunciados pelo scanner).
+* optional **device-native** features, such as blank page detection, skew correction or edge removal (enabled only if announced by the scanner).
 
-As capacidades devem ser expostas em um modelo interno estável, mas o payload bruto do protocolo deve ser preservado para diagnóstico.
+Capabilities must be exposed in a stable internal model, but the raw protocol payload must be preserved for diagnostics.
 
-### 5.3 Configurações de digitalização
+### 5.3 Scan settings
 
-* Origem: flatbed, ADF, ADF duplex.
+* Source: flatbed, ADF, ADF duplex.
 
-* Resolução: validada contra as capacidades.
+* Resolution: validated against the capabilities.
 
-* Modo de cor.
+* Color mode.
 
-* Tamanho de página e orientação.
+* Page size and orientation.
 
-* Formato de saída.
+* Output format.
 
-* Compressão/qualidade, quando suportada.
+* Compression/quality, when supported.
 
-* Brilho, contraste e saturação apenas se o equipamento oferecer suporte real.
+* Brightness, contrast and saturation only if the device offers real support.
 
-* Presets nomeados, com valores padrão por dispositivo.
+* Named presets, with default values per device.
 
-Configurações inválidas devem falhar antes de o trabalho começar, com mensagem clara.
+Invalid settings must fail before the job starts, with a clear message.
 
-### 5.4 Ciclo de vida de trabalhos
+### 5.4 Job lifecycle
 
-Estados:
+States:
 
 ```
 queued -> preparing -> scanning -> processing -> completed
                     \-> canceling -> canceled
                     \-> failed
-completed -> expired (após política de retenção)
+completed -> expired (after retention policy)
 ```
 
-Requisitos:
+Requirements:
 
-* Criar trabalho com configurações explícitas.
+* Create a job with explicit settings.
 
-* Enfileirar por dispositivo; evitar dois trabalhos simultâneos no mesmo equipamento.
+* Queue per device; avoid two simultaneous jobs on the same device.
 
-* Informar progresso: página atual, páginas concluídas, fase.
+* Report progress: current page, completed pages, phase.
 
-* Permitir cancelamento quando o protocolo suportar.
+* Allow cancellation when the protocol supports it.
 
-* Permitir polling e eventos em tempo real (SSE).
+* Allow polling and real-time events (SSE).
 
-* Aplicar timeout por fase e timeout total.
+* Apply per-phase timeout and total timeout.
 
-* Retentativas somente quando a falha for transitória (ex: HTTP `503` durante aquecimento ou transição de página no ADF).
+* Retry only when the failure is transient (e.g. HTTP `503` during warm-up or page transition in the ADF).
 
-* Chave de idempotência para evitar trabalhos duplicados em chamadas repetidas.
+* Idempotency key to avoid duplicate jobs on repeated calls.
 
-* Limpeza automática de trabalhos e artefatos antigos.
+* Automatic cleanup of old jobs and artifacts.
 
-### 5.5 Montagem de documentos
+### 5.5 Document assembly
 
-* Um trabalho pode produzir uma ou várias páginas (artefatos).
+* A job can produce one or several pages (artifacts).
 
-* O núcleo e a API devem expor sessões de montagem de documentos (`Document`), permitindo anexar páginas de trabalhos diferentes.
+* The core and the API must expose document assembly sessions (`Document`), allowing pages from different jobs to be appended.
 
-* Reordenar, girar (90°, 180°, 270°), excluir e restaurar páginas.
+* Reorder, rotate (90°, 180°, 270°), delete and restore pages.
 
-* Gerar e servir miniaturas sob demanda para visualização.
+* Generate and serve thumbnails on demand for preview.
 
-* Exibir alertas de página em branco apenas quando o próprio scanner/protocolo reportar essa condição (sem processamento pesado de imagem no núcleo).
+* Show blank page warnings only when the scanner/protocol itself reports that condition (no heavy image processing in the core).
 
-* Salvar o documento final em PDF multipágina ou exportar páginas individuais.
+* Save the final document as a multi-page PDF or export individual pages.
 
-* Evitar recodificação desnecessária: quando o scanner entregar PDF, preservar as páginas; quando entregar imagem, incorporar a imagem sem perda, se o formato permitir.
+* Avoid unnecessary re-encoding: when the scanner delivers PDF, preserve the pages; when it delivers an image, embed the image losslessly, if the format allows.
 
-### 5.6 Saída e armazenamento
+### 5.6 Output and storage
 
-* Formatos iniciais: PDF, JPEG e PNG. TIFF pode entrar como extensão.
+* Initial formats: PDF, JPEG and PNG. TIFF may come in as an extension.
 
-* Nomes de arquivo seguros, com caracteres inválidos tratados (compatíveis com NTFS no Windows e ext4/btrfs no Linux).
+* Safe file names, with invalid characters handled (compatible with NTFS on Windows and ext4/btrfs on Linux).
 
-* Escrita atômica: gravar em arquivo temporário via streaming e renomear ao final.
+* Atomic writes: write to a temporary file via streaming and rename at the end.
 
-* Checksum SHA-256 calculado durante o streaming de escrita de cada artefato.
+* SHA-256 checksum computed during the write stream of each artifact.
 
-* Diretório de trabalho configurável.
+* Configurable working directory.
 
-* Limpeza de temporários após download confirmado ou expiração.
+* Cleanup of temporary files after confirmed download or expiration.
 
-* Política de retenção configurável.
+* Configurable retention policy.
 
-* Nenhum documento deve ser apagado silenciosamente antes de o usuário ou consumidor confirmar o recebimento ou atingir o TTL configurado.
+* No document must be deleted silently before the user or consumer confirms receipt or reaches the configured TTL.
 
-### 5.7 Status e diagnóstico do dispositivo
+### 5.7 Device status and diagnostics
 
-* Online/offline e latência de rede.
+* Online/offline and network latency.
 
-* Ocioso, ocupado, aquecendo ou em erro.
+* Idle, busy, warming up or in error.
 
-* Estados físicos reportados: tampa aberta, falta de papel, atolamento, ADF vazio.
+* Reported physical states: cover open, out of paper, paper jam, ADF empty.
 
-* Versão de firmware/modelo, quando disponível.
+* Firmware/model version, when available.
 
-* Diagnóstico de protocolo: endpoint usado, status TLS/certificado, capacidades brutas, último erro.
+* Protocol diagnostics: endpoint used, TLS/certificate status, raw capabilities, last error.
 
 ### 5.8 Presets
 
-* Conjuntos nomeados de configurações.
+* Named sets of settings.
 
-* Presets globais e por dispositivo.
+* Global and per-device presets.
 
-* Validação contra as capacidades atuais.
+* Validation against current capabilities.
 
-* Importação/exportação em JSON ou TOML.
+* Import/export in JSON or TOML.
 
 ### 5.9 CLI
 
-Comandos sugeridos:
+Suggested commands:
 
 ```
 scanner list
-scanner add <uri-ou-ip>              # inclusão manual quando mDNS estiver bloqueado
-scanner trust <device>                # inspeciona e confia no certificado TLS (TOFU)
+scanner add <uri-or-ip>               # manual addition when mDNS is blocked
+scanner trust <device>                # inspects and trusts the TLS certificate (TOFU)
 scanner capabilities <device>
-scanner scan --device <id> --source adf --duplex --dpi 300 --format pdf --out arquivo.pdf
+scanner scan --device <id> --source adf --duplex --dpi 300 --format pdf --out file.pdf
 scanner jobs
 scanner job <id>
 scanner cancel <id>
@@ -296,155 +296,155 @@ scanner serve
 scanner doctor
 ```
 
-A CLI deve ser útil tanto para uso manual quanto para scripts e automações, com suporte a saída em JSON (`--json`).
+The CLI must be useful both for manual use and for scripts and automations, with support for JSON output (`--json`).
 
-### 5.10 API HTTP local
+### 5.10 Local HTTP API
 
-* API REST/JSON versionada (`/v1`).
+* Versioned REST/JSON API (`/v1`).
 
-* OpenAPI gerado a partir do código.
+* OpenAPI generated from the code.
 
-* Autenticação por token local armazenado com permissão restrita ao usuário atual.
+* Authentication via a local token stored with permissions restricted to the current user.
 
-* Bind em `127.0.0.1` por padrão.
+* Bind to `127.0.0.1` by default.
 
-* Exposição opcional em LAN com pareamento, token com expiração e TLS.
+* Optional LAN exposure with pairing, expiring token and TLS.
 
-* SSE para eventos de progresso (compatível com clientes autenticados via `fetch` streaming ou ticket efêmero).
+* SSE for progress events (compatible with clients authenticated via `fetch` streaming or ephemeral ticket).
 
-* Download de artefatos por streaming.
+* Artifact download via streaming.
 
-* Formato de erro padronizado (RFC 9457).
+* Standardized error format (RFC 9457).
 
-* Limites de tamanho de requisição e de concorrência.
+* Request size and concurrency limits.
 
-### 5.11 Biblioteca Rust
+### 5.11 Rust library
 
-* API assíncrona, independente de GUI e de servidor HTTP.
+* Async API, independent of GUI and HTTP server.
 
-* Traits públicos para backends, descoberta, armazenamento e eventos.
+* Public traits for backends, discovery, storage and events.
 
-* Feature flags para adaptadores de rede.
+* Feature flags for network adapters.
 
-* Sem dependência obrigatória de runtime específico de interface.
+* No mandatory dependency on an interface-specific runtime.
 
-* Documentação com exemplos e testes de contrato.
+* Documentation with examples and contract tests.
 
-### 5.12 GUI desktop
+### 5.12 Desktop GUI
 
-* Consome a API local (em modo embarcado ou conectada a uma instância local), garantindo que toda funcionalidade de interface também exista na API.
+* Consumes the local API (embedded or connected to a local instance), ensuring that every interface feature also exists in the API.
 
-* Descoberta e seleção de scanner, inclusão manual por IP e fluxo simples para confiar em certificados autoassinados (TOFU).
+* Scanner discovery and selection, manual addition by IP and a simple flow to trust self-signed certificates (TOFU).
 
-* Configurações em painel simples, com presets.
+* Settings in a simple panel, with presets.
 
-* Pré-visualização da primeira página.
+* First-page preview.
 
-* Digitalização com progresso e cancelamento.
+* Scanning with progress and cancellation.
 
-* Montagem de páginas com miniaturas.
+* Page assembly with thumbnails.
 
-* Salvar/exportar.
+* Save/export.
 
-* Diagnóstico e logs acessíveis.
+* Accessible diagnostics and logs.
 
-* Interface em português e inglês, com possibilidade de outras localizações.
+* Interface in Portuguese and English, with the possibility of other locales.
 
-* Acessibilidade: navegação por teclado, contraste e textos claros.
+* Accessibility: keyboard navigation, contrast and clear text.
 
-## 6. Requisitos não funcionais
+## 6. Non-functional requirements
 
-### 6.1 Desempenho
+### 6.1 Performance
 
-* Primeira página em tempo compatível com o equipamento e a resolução escolhida.
+* First page in time compatible with the device and the chosen resolution.
 
-* Suporte a lotes grandes de ADF sem carregar todas as páginas em memória.
+* Support for large ADF batches without loading all pages into memory.
 
-* Streaming ponta a ponta: do scanner (via rede) para o disco e do disco para a API/cliente.
+* End-to-end streaming: from the scanner (over the network) to disk and from disk to the API/client.
 
-* Uso de memória previsível em 300 e 600 dpi.
+* Predictable memory usage at 300 and 600 dpi.
 
-### 6.2 Confiabilidade
+### 6.2 Reliability
 
-* Recuperação após queda do processo: trabalhos incompletos encontrados na inicialização devem ser marcados como `failed` (ou `interrupted`), nunca como concluídos.
+* Recovery after process crash: incomplete jobs found at startup must be marked as `failed` (or `interrupted`), never as completed.
 
-* Arquivos parciais devem ser removidos ou marcados como inválidos.
+* Partial files must be removed or marked as invalid.
 
-* Cancelamento não deve deixar o dispositivo preso.
+* Cancellation must not leave the device stuck.
 
-* Timeouts e retentativas devem ser explícitos.
+* Timeouts and retries must be explicit.
 
-### 6.3 Segurança e privacidade
+### 6.3 Security and privacy
 
-* Nenhuma telemetria, analytics ou envio para nuvem.
+* No telemetry, analytics or cloud upload.
 
-* Nenhuma conta obrigatória.
+* No mandatory account.
 
-* API local por padrão, com token.
+* Local API by default, with a token.
 
-* Exposição em LAN apenas por decisão explícita.
+* LAN exposure only by explicit decision.
 
-* **Política TLS para scanners:** validação TLS ativa por padrão. Para scanners com certificados autoassinados (`_uscans._tcp`), adotar **TOFU (Trust On First Use)** com pinning do fingerprint SHA-256 por dispositivo após confirmação do usuário; nunca desativar validação TLS globalmente.
+* **TLS policy for scanners:** TLS validation active by default. For scanners with self-signed certificates (`_uscans._tcp`), adopt **TOFU (Trust On First Use)** with SHA-256 fingerprint pinning per device after user confirmation; never disable TLS validation globally.
 
-* Logs sem conteúdo de documentos, credenciais ou caminhos pessoais completos.
+* Logs without document content, credentials or full personal paths.
 
-* Arquivos temporários e arquivo de token com permissões restritas ao usuário atual (ACL no Windows e `0600` no Linux).
+* Temporary files and the token file with permissions restricted to the current user (ACL on Windows and `0600` on Linux).
 
-* Limpeza de artefatos conforme política.
+* Artifact cleanup according to policy.
 
-* Dependências auditadas (`cargo audit`) e lockfile versionado.
+* Audited dependencies (`cargo audit`) and versioned lockfile.
 
-### 6.4 Portabilidade
+### 6.4 Portability
 
-* **Windows 10/11 e Linux** (x86_64 e ARM64).
+* **Windows 10/11 and Linux** (x86_64 and ARM64).
 
-* Builds portáteis no Windows (executável único sem instalador obrigatório).
+* Portable builds on Windows (single executable without a mandatory installer).
 
-* Sem necessidade de privilégios de administrador para operar.
+* No administrator privileges required to operate.
 
-* Documentação de regras de firewall (Windows Defender Firewall e `ufw`/`firewalld` no Linux) para mDNS e descoberta na rede.
+* Documentation of firewall rules (Windows Defender Firewall and `ufw`/`firewalld` on Linux) for mDNS and network discovery.
 
-### 6.5 Manutenibilidade
+### 6.5 Maintainability
 
-* Workspace Rust enxuto no início, crescendo para novos crates apenas quando houver fronteira real.
+* Lean Rust workspace at the start, growing to new crates only when there is a real boundary.
 
-* Erros tipados, sem `unwrap`/`expect` em caminhos de produção.
+* Typed errors, no `unwrap`/`expect` in production paths.
 
-* Testes unitários, de integração e de contrato.
+* Unit, integration and contract tests.
 
-* Versionamento semântico.
+* Semantic versioning.
 
-* Changelog e documentação de compatibilidade.
+* Changelog and compatibility documentation.
 
-### 6.6 Licenciamento
+### 6.6 Licensing
 
-* Licença permissiva, preferencialmente dual `MIT OR Apache-2.0` (padrão do ecossistema Rust).
+* Permissive license, preferably dual `MIT OR Apache-2.0` (Rust ecosystem standard).
 
-* Verificação de licenças de dependências.
+* Dependency license verification.
 
-## 7. Arquitetura proposta
+## 7. Proposed architecture
 
-### 7.1 Visão geral
+### 7.1 Overview
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                         Interfaces                          │
-│  CLI (núcleo ou API)   GUI desktop (via API)   Integradores │
+│  CLI (core or API)     GUI desktop (via API)   Integrators  │
 └───────────────┬──────────────────┬─────────────────┬────────┘
                 │                  ▼                 ▼
                 │       ┌───────────────────────────────┐
-                │       │        API HTTP local         │
+                │       │        Local HTTP API         │
                 │       └──────────────┬────────────────┘
                 ▼                      ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                      Núcleo (Rust)                          │
+│                       Core (Rust)                           │
 │  DeviceRegistry  JobManager  DocumentSession  Presets       │
 │  Capabilities    Errors      Events           Storage       │
 └───────────────┬─────────────────────────────────────────────┘
                 │
                 ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                  Abstração de backend                       │
+│                   Backend abstraction                       │
 │  ScannerBackend  Discovery  ArtifactStore                   │
 └───────┬──────────────────────┬──────────────────────┬───────┘
         ▼                      ▼                      ▼
@@ -452,48 +452,48 @@ A CLI deve ser útil tanto para uso manual quanto para scripts e automações, c
         │                      │                      │
         ▼                      ▼                      ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                    Scanners em Rede (LAN)                   │
+│                   Network scanners (LAN)                    │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### 7.2 Organização em crates (Evolutiva)
+### 7.2 Crate organization (Evolving)
 
-Como o projeto é focado em rede e não exige bindings de drivers nativos de SO (SANE/WIA), o workspace permanece leve e 100% Rust puro:
+Since the project is network-focused and does not require native OS driver bindings (SANE/WIA), the workspace stays light and 100% pure Rust:
 
-**Fase inicial (M0–M2):**
-
-```
-crates/
-├── scanner-core/          # modelos, traits, máquina de estados, erros, storage, discovery
-├── scanner-escl/          # adaptador eSCL/AirScan + mock server para testes
-├── scanner-api/           # servidor HTTP (axum), OpenAPI, autenticação, SSE
-└── scanner-cli/           # CLI (valida o núcleo e a API)
-```
-
-**Expansão planejada (M3+):**
+**Initial phase (M0–M2):**
 
 ```
 crates/
-├── scanner-gui/           # aplicativo desktop Windows/Linux (M3)
-├── scanner-wsd/           # adaptador WSD/WS-Scan (M4)
-└── scanner-ipp/           # adaptador IPP Scan (M4)
+├── scanner-core/          # models, traits, state machine, errors, storage, discovery
+├── scanner-escl/          # eSCL/AirScan adapter + mock server for tests
+├── scanner-api/           # HTTP server (axum), OpenAPI, authentication, SSE
+└── scanner-cli/           # CLI (validates the core and the API)
 ```
 
-Regras de dependência:
+**Planned expansion (M3+):**
 
-* `scanner-core` não depende de HTTP, GUI ou CLI.
+```
+crates/
+├── scanner-gui/           # Windows/Linux desktop application (M3)
+├── scanner-wsd/           # WSD/WS-Scan adapter (M4)
+└── scanner-ipp/           # IPP Scan adapter (M4)
+```
 
-* Adaptadores dependem de `scanner-core` e de suas próprias bibliotecas de protocolo.
+Dependency rules:
 
-* `scanner-api` e `scanner-cli` dependem do núcleo.
+* `scanner-core` does not depend on HTTP, GUI or CLI.
 
-* `scanner-gui` consome a API local.
+* Adapters depend on `scanner-core` and on their own protocol libraries.
 
-* O núcleo não conhece detalhes de fabricante.
+* `scanner-api` and `scanner-cli` depend on the core.
 
-### 7.3 Traits principais (Baseados em streaming)
+* `scanner-gui` consumes the local API.
 
-O contrato do backend reflete o fluxo real de protocolos como eSCL (consumo sequencial de páginas via streaming):
+* The core knows no vendor details.
+
+### 7.3 Main traits (Streaming-based)
+
+The backend contract reflects the real flow of protocols such as eSCL (sequential page consumption via streaming):
 
 ```rust
 use std::pin::Pin;
@@ -517,8 +517,8 @@ pub trait ScannerBackend: Send + Sync {
     async fn start_scan(&self, request: ScanRequest) -> Result<JobId, ScannerError>;
     async fn job_status(&self, id: &JobId) -> Result<JobStatus, ScannerError>;
 
-    /// Obtém a próxima página/documento do trabalho em streaming.
-    /// Retorna `Ok(None)` quando não houver mais páginas (ex: HTTP 404 no eSCL).
+    /// Fetches the next page/document of the job as a stream.
+    /// Returns `Ok(None)` when there are no more pages (e.g. HTTP 404 in eSCL).
     async fn next_document(&self, id: &JobId) -> Result<Option<DocumentStream>, ScannerError>;
 
     async fn cancel(&self, id: &JobId) -> Result<(), ScannerError>;
@@ -530,51 +530,51 @@ pub trait Discovery: Send + Sync {
 }
 ```
 
-O `JobManager` no núcleo consome `next_document` em loop até receber `Ok(None)`, gravando cada página diretamente no `ArtifactStore` em disco, calculando o SHA-256 em tempo real e emitindo eventos de progresso.
+The `JobManager` in the core consumes `next_document` in a loop until it receives `Ok(None)`, writing each page directly to the `ArtifactStore` on disk, computing the SHA-256 in real time and emitting progress events.
 
-### 7.4 Máquina de estados
+### 7.4 State machine
 
-* `JobManager` mantém o estado autoritativo.
+* `JobManager` keeps the authoritative state.
 
-* Cada dispositivo tem uma fila e limite de concorrência igual a 1.
+* Each device has a queue and a concurrency limit of 1.
 
-* Eventos são publicados em um barramento interno (`tokio::sync::broadcast`).
+* Events are published on an internal bus (`tokio::sync::broadcast`).
 
-* Cancelamento usa `CancellationToken`.
+* Cancellation uses `CancellationToken`.
 
-* Persistência de estado permite detectar e limpar trabalhos interrompidos após reinício.
+* State persistence makes it possible to detect and clean up interrupted jobs after a restart.
 
-### 7.5 Modelo de domínio
+### 7.5 Domain model
 
-Entidades principais:
+Main entities:
 
-* `Device`: identidade, nome, modelo, endereço IP/URI, backend, política TLS (fingerprint confiável).
+* `Device`: identity, name, model, IP address/URI, backend, TLS policy (trusted fingerprint).
 
-* `Capabilities`: origens, resoluções, modos de cor, tamanhos, formatos, limites.
+* `Capabilities`: sources, resolutions, color modes, sizes, formats, limits.
 
-* `ScanRequest`: dispositivo, configurações, metadados de sessão.
+* `ScanRequest`: device, settings, session metadata.
 
-* `Job`: id, estado, progresso, timestamps, erro.
+* `Job`: id, state, progress, timestamps, error.
 
-* `Artifact`: id, caminho em disco, MIME type, tamanho, checksum SHA-256, contagem de páginas.
+* `Artifact`: id, on-disk path, MIME type, size, SHA-256 checksum, page count.
 
-* `Page`: referência a um artefato, índice de página, rotação (0/90/180/270), metadados.
+* `Page`: reference to an artifact, page index, rotation (0/90/180/270), metadata.
 
-* `Document`: sessão de montagem com coleção ordenada de `Page`.
+* `Document`: assembly session with an ordered collection of `Page`.
 
-* `Preset`: nome, configurações, escopo.
+* `Preset`: name, settings, scope.
 
-### 7.6 Armazenamento
+### 7.6 Storage
 
-Para o MVP, armazenamento em arquivos com metadados JSON é suficiente. Para histórico, presets e recuperação robusta, SQLite pode ser adotado posteriormente.
+For the MVP, file storage with JSON metadata is enough. For history, presets and robust recovery, SQLite can be adopted later.
 
-Sugestão de layout (usando diretórios padrão do sistema via crate `directories`: `%LOCALAPPDATA%` no Windows e `~/.local/share` no Linux):
+Suggested layout (using the system default directories via the `directories` crate: `%LOCALAPPDATA%` on Windows and `~/.local/share` on Linux):
 
 ```
 <data-dir>/
 ├── config.toml
-├── auth.token             # permissão restrita ao usuário
-├── devices.json           # inclui dispositivos manuais e fingerprints TLS (TOFU)
+├── auth.token             # restricted to the current user
+├── devices.json           # includes manual devices and TLS fingerprints (TOFU)
 ├── presets.json
 ├── jobs/
 │   └── <job-id>/
@@ -586,9 +586,9 @@ Sugestão de layout (usando diretórios padrão do sistema via crate `directorie
 └── temp/
 ```
 
-### 7.7 Erros
+### 7.7 Errors
 
-Taxonomia diferenciando falhas de protocolo de condições físicas recuperáveis:
+Taxonomy differentiating protocol failures from recoverable physical conditions:
 
 ```
 DiscoveryError
@@ -596,11 +596,11 @@ UnsupportedCapability
 InvalidRequest
 DeviceBusy
 DeviceOffline
-DeviceWarmingUp          # retentável
-PaperJam                 # ação do usuário necessária
-AdfEmpty                 # ação do usuário necessária
-CoverOpen                # ação do usuário necessária
-TlsUntrustedCertificate  # requer confirmação TOFU (inclui fingerprint)
+DeviceWarmingUp          # retryable
+PaperJam                 # user action required
+AdfEmpty                 # user action required
+CoverOpen                # user action required
+TlsUntrustedCertificate  # requires TOFU confirmation (includes fingerprint)
 AuthenticationRequired
 ProtocolError
 Timeout
@@ -609,50 +609,50 @@ StorageError
 InternalError
 ```
 
-Cada erro deve informar:
+Each error must report:
 
-* código estável;
+* stable code;
 
-* mensagem clara para o usuário;
+* clear message for the user;
 
-* mensagem técnica;
+* technical message;
 
-* se é retentável (`retryable: bool`);
+* whether it is retryable (`retryable: bool`);
 
-* contexto do dispositivo/trabalho, sem dados sensíveis.
+* device/job context, without sensitive data.
 
-## 8. Contrato da API local
+## 8. Local API contract
 
-### 8.1 Endpoints mínimos
+### 8.1 Minimum endpoints
 
 ```
-# Saúde e eventos
+# Health and events
 GET    /v1/health
 GET    /v1/events
 
-# Dispositivos
+# Devices
 GET    /v1/devices
-POST   /v1/devices                     # inclusão manual por IP/URI
+POST   /v1/devices                     # manual addition by IP/URI
 GET    /v1/devices/{id}
-POST   /v1/devices/{id}/trust          # confirmar fingerprint TLS (TOFU)
+POST   /v1/devices/{id}/trust          # confirm the TLS fingerprint (TOFU)
 GET    /v1/devices/{id}/capabilities
 
-# Trabalhos e artefatos
+# Jobs and artifacts
 POST   /v1/devices/{id}/jobs
 GET    /v1/jobs
 GET    /v1/jobs/{id}
 POST   /v1/jobs/{id}/cancel
 GET    /v1/jobs/{id}/artifacts
-GET    /v1/artifacts/{id}              # download em streaming
-GET    /v1/artifacts/{id}/thumbnail    # miniatura sob demanda
+GET    /v1/artifacts/{id}              # streaming download
+GET    /v1/artifacts/{id}/thumbnail    # thumbnail on demand
 DELETE /v1/artifacts/{id}
 
-# Montagem de documentos
+# Document assembly
 POST   /v1/documents
 GET    /v1/documents/{id}
-POST   /v1/documents/{id}/pages        # anexar páginas de um artefato/job
-PATCH  /v1/documents/{id}/pages        # reordenar, girar ou excluir páginas
-POST   /v1/documents/{id}/export       # gerar PDF final em streaming
+POST   /v1/documents/{id}/pages        # append pages from an artifact/job
+PATCH  /v1/documents/{id}/pages        # reorder, rotate or delete pages
+POST   /v1/documents/{id}/export       # generate the final PDF as a stream
 DELETE /v1/documents/{id}
 
 # Presets
@@ -660,7 +660,7 @@ GET    /v1/presets
 POST   /v1/presets
 ```
 
-### 8.2 Exemplo de criação de trabalho
+### 8.2 Job creation example
 
 ```http
 POST /v1/devices/scanner-01/jobs
@@ -675,13 +675,13 @@ Idempotency-Key: 7f4c2a1e-...
   "page_size": "a4",
   "output_format": "pdf",
   "metadata": {
-    "consumer": "exemplo",
-    "session_id": "sessao-123"
+    "consumer": "example",
+    "session_id": "session-123"
   }
 }
 ```
 
-Resposta:
+Response:
 
 ```json
 {
@@ -692,9 +692,9 @@ Resposta:
 }
 ```
 
-### 8.3 Eventos (SSE)
+### 8.3 Events (SSE)
 
-`GET /v1/events` retorna Server-Sent Events:
+`GET /v1/events` returns Server-Sent Events:
 
 ```
 event: job.progress
@@ -704,166 +704,166 @@ event: job.completed
 data: {"job_id":"job_01J...","artifacts":[{"id":"art_01J...","pages":5}]}
 ```
 
-**Nota de autenticação em SSE:** Como a API nativa `EventSource` de navegadores/webviews não permite cabeçalhos personalizados (`Authorization: Bearer`), clientes baseados em webview (como Tauri) devem consumir `GET /v1/events` usando `fetch` com leitura de `ReadableStream` (suporta `Authorization` nativamente) ou solicitar um ticket efêmero de uso único via `POST /v1/events/ticket`.
+**SSE authentication note:** Because the native `EventSource` API of browsers/webviews does not allow custom headers (`Authorization: Bearer`), webview-based clients (such as Tauri) must consume `GET /v1/events` using `fetch` with `ReadableStream` reading (supports `Authorization` natively) or request a one-time ephemeral ticket via `POST /v1/events/ticket`.
 
-### 8.4 Autenticação e exposição
+### 8.4 Authentication and exposure
 
-* **Uso local (`127.0.0.1`):** token estático gerado no primeiro uso e salvo em `<data-dir>/auth.token` com permissão restrita ao usuário, permitindo integração simples com a CLI e scripts locais.
+* **Local use (`127.0.0.1`):** static token generated on first use and saved to `<data-dir>/auth.token` with permissions restricted to the user, allowing simple integration with the CLI and local scripts.
 
-* **Exposição em LAN:** opt-in explícito, exigindo TLS e tokens com escopo e expiração gerados por fluxo de pareamento.
+* **LAN exposure:** explicit opt-in, requiring TLS and scoped, expiring tokens generated by a pairing flow.
 
-* **Proteção de navegador:** CORS restrito (nunca `*` por padrão) e validação de cabeçalhos `Host`/`Origin` contra ataques de DNS rebinding.
+* **Browser protection:** restricted CORS (never `*` by default) and validation of `Host`/`Origin` headers against DNS rebinding attacks.
 
-* Limites de taxa e de tamanho de requisição.
+* Rate and request size limits.
 
-* Nenhuma credencial em URL.
+* No credentials in URLs.
 
-### 8.5 Formato de erro
+### 8.5 Error format
 
-Usar Problem Details (RFC 9457):
+Use Problem Details (RFC 9457):
 
 ```json
 {
   "type": "https://scanner.local/errors/paper-jam",
-  "title": "Atolamento de papel",
+  "title": "Paper jam",
   "status": 409,
-  "detail": "O alimentador automático reportou atolamento na página 3.",
+  "detail": "The automatic feeder reported a paper jam on page 3.",
   "code": "PaperJam",
   "retryable": false
 }
 ```
 
-### 8.6 Versionamento
+### 8.6 Versioning
 
-* Prefixo `/v1` no caminho.
+* `/v1` prefix in the path.
 
-* Campos novos opcionais dentro da mesma versão.
+* New optional fields within the same version.
 
-* Mudanças incompatíveis exigem `/v2`.
+* Breaking changes require `/v2`.
 
-* OpenAPI publicado junto com a release.
+* OpenAPI published with the release.
 
-## 9. Estratégia de protocolos
+## 9. Protocol strategy
 
-### 9.1 Ordem de prioridade
+### 9.1 Priority order
 
-1. **eSCL/AirScan** — HTTP/HTTPS + XML, descoberta por mDNS (`_uscan._tcp` e `_uscans._tcp`), amplamente suportado por scanners e multifuncionais em rede. Primeiro adaptador.
+1. **eSCL/AirScan** — HTTP/HTTPS + XML, discovery via mDNS (`_uscan._tcp` and `_uscans._tcp`), widely supported by network scanners and multifunction devices. First adapter.
 
-2. **WSD/WS-Scan** — relevante no ecossistema Windows para impressoras multifuncionais em rede; segundo adaptador.
+2. **WSD/WS-Scan** — relevant in the Windows ecosystem for network multifunction printers; second adapter.
 
-3. **IPP Scan** — padrão PWG sobre IPP/IPPS; útil para equipamentos mais recentes.
+3. **IPP Scan** — PWG standard over IPP/IPPS; useful for newer devices.
 
-4. **Adaptadores específicos de fabricante** — apenas quando não houver caminho padrão viável.
+4. **Vendor-specific adapters** — only when there is no viable standard path.
 
 ### 9.2 eSCL/AirScan
 
-Fluxo típico:
+Typical flow:
 
-1. Descobrir `_uscan._tcp` e `_uscans._tcp` via mDNS (ou usar URI adicionada manualmente via `scanner add`).
+1. Discover `_uscan._tcp` and `_uscans._tcp` via mDNS (or use a URI added manually via `scanner add`).
 
-2. Se HTTPS com certificado autoassinado, verificar fingerprint confiável (TOFU) ou retornar `TlsUntrustedCertificate`.
+2. If HTTPS with a self-signed certificate, check the trusted fingerprint (TOFU) or return `TlsUntrustedCertificate`.
 
-3. Consultar `GET /eSCL/ScannerCapabilities`.
+3. Query `GET /eSCL/ScannerCapabilities`.
 
-4. Criar trabalho via `POST /eSCL/ScanJobs` com XML validado; obter URI do job no cabeçalho `Location`.
+4. Create a job via `POST /eSCL/ScanJobs` with validated XML; obtain the job URI from the `Location` header.
 
-5. Consumir páginas em loop via `GET {job_uri}/NextDocument`:
+5. Consume pages in a loop via `GET {job_uri}/NextDocument`:
 
-   * `200 OK`: fazer streaming dos bytes para o `ArtifactStore`.
+   * `200 OK`: stream the bytes to the `ArtifactStore`.
 
-   * `503 Service Unavailable`: aguardar backoff curto e tentar novamente (scanner aquecendo ou puxando próxima folha).
+   * `503 Service Unavailable`: wait for a short backoff and retry (scanner warming up or pulling the next sheet).
 
-   * `404 Not Found`: fim do lote.
+   * `404 Not Found`: end of the batch.
 
-6. Em caso de cancelamento, enviar `DELETE {job_uri}`.
+6. On cancellation, send `DELETE {job_uri}`.
 
 ### 9.3 WSD/WS-Scan
 
-* SOAP sobre HTTP.
+* SOAP over HTTP.
 
-* Descoberta por WS-Discovery (UDP multicast) e metadados mais burocráticos.
+* Discovery via WS-Discovery (UDP multicast) and more bureaucratic metadata.
 
-* Útil para equipamentos em rede que não expõem eSCL.
+* Useful for network devices that do not expose eSCL.
 
-* Isolado em crate/feature flag própria.
+* Isolated in its own crate/feature flag.
 
-### 9.4 Adaptadores proprietários
+### 9.4 Proprietary adapters
 
-Se um equipamento em rede não oferecer protocolo padrão:
+If a network device does not offer a standard protocol:
 
-* verificar primeiro SDK ou documentação oficial do fabricante;
+* check the vendor's official SDK or documentation first;
 
-* isolar o adaptador em crate separado;
+* isolate the adapter in a separate crate;
 
-* não publicar detalhes proprietários no repositório principal;
+* do not publish proprietary details in the main repository;
 
-* não contornar autenticação, TLS pinning ou proteções técnicas;
+* do not bypass authentication, TLS pinning or technical protections;
 
-* documentar que o adaptador pode quebrar com atualizações de firmware/app.
+* document that the adapter may break with firmware/app updates.
 
-## 10. Experiência do usuário
+## 10. User experience
 
-### 10.1 Primeiro uso
+### 10.1 First use
 
-1. Abrir a ferramenta.
+1. Open the tool.
 
-2. Descobrir scanners automaticamente na rede (ou adicionar o IP manualmente caso o roteador isole o tráfego multicast entre Wi-Fi e cabo).
+2. Discover scanners automatically on the network (or add the IP manually if the router isolates multicast traffic between Wi-Fi and cable).
 
-3. Selecionar um dispositivo (e aprovar o certificado TLS via TOFU, se aplicável).
+3. Select a device (and approve the TLS certificate via TOFU, if applicable).
 
-4. Consultar capacidades.
+4. Query capabilities.
 
-5. Executar uma digitalização de teste.
+5. Run a test scan.
 
-6. Salvar um preset padrão.
+6. Save a default preset.
 
-### 10.2 Fluxo diário e ADF
+### 10.2 Daily flow and ADF
 
-1. Selecionar o scanner e o preset.
+1. Select the scanner and the preset.
 
-2. Escolher origem (vidro ou ADF simplex/duplex) e configurações.
+2. Choose the source (glass or ADF simplex/duplex) and settings.
 
-3. Iniciar a digitalização e acompanhar o progresso página a página.
+3. Start scanning and follow progress page by page.
 
-4. Revisar miniaturas, anexar novas páginas, reordenar, girar ou excluir.
+4. Review thumbnails, append new pages, reorder, rotate or delete.
 
-5. Salvar em PDF ou exportar páginas individuais.
+5. Save as PDF or export individual pages.
 
-### 10.3 Tratamento de erros
+### 10.3 Error handling
 
-* **Scanner offline / falha no mDNS:** oferecer reconexão, diagnóstico de rede (`scanner doctor`) e inclusão manual por IP.
+* **Scanner offline / mDNS failure:** offer reconnection, network diagnostics (`scanner doctor`) and manual addition by IP.
 
-* **Atolamento / ADF vazio / Tampa aberta:** exibir instrução específica com base na taxonomia de erros e permitir retomar.
+* **Paper jam / empty ADF / cover open:** show specific instruction based on the error taxonomy and allow resuming.
 
-* **Certificado autoassinado:** exibir fingerprint do dispositivo e botão explícito para confiar.
+* **Self-signed certificate:** show the device fingerprint and an explicit trust button.
 
-* **Timeout:** permitir repetir sem duplicar trabalho (`Idempotency-Key`).
+* **Timeout:** allow retrying without duplicating the job (`Idempotency-Key`).
 
-* **Cancelamento:** confirmar que o dispositivo ficou livre.
+* **Cancellation:** confirm that the device is free.
 
-## 11. Testes e qualidade
+## 11. Testing and quality
 
-### 11.1 Testes unitários
+### 11.1 Unit tests
 
-* Parsers XML/JSON e normalização de capacidades.
+* XML/JSON parsers and capability normalization.
 
-* Validação de configurações e máquina de estados.
+* Settings validation and state machine.
 
-* Política de retenção, sanitização de nomes e taxonomia de erros.
+* Retention policy, file name sanitization and error taxonomy.
 
-### 11.2 Testes de integração
+### 11.2 Integration tests
 
-* Servidor mock de eSCL (simulando `_uscan`, `_uscans` com TLS autoassinado, `503` transitório, `404` de fim de lote, streaming de múltiplas páginas e cancelamento).
+* eSCL mock server (simulating `_uscan`, `_uscans` with a self-signed TLS certificate, transient `503`, end-of-batch `404`, multi-page streaming and cancellation).
 
-* Recuperação após reinício com jobs incompletos.
+* Recovery after restart with incomplete jobs.
 
-* Concorrência por dispositivo (enfileiramento).
+* Per-device concurrency (queueing).
 
-### 11.3 Testes de contrato e fuzzing
+### 11.3 Contract tests and fuzzing
 
-* OpenAPI validado em CI.
+* OpenAPI validated in CI.
 
-* Fuzzing de parsers XML/JSON, cabeçalhos HTTP e sanitização de caminhos.
+* Fuzzing of XML/JSON parsers, HTTP headers and path sanitization.
 
 ### 11.4 CI
 
@@ -875,80 +875,80 @@ Se um equipamento em rede não oferecer protocolo padrão:
 
 * `cargo audit`
 
-* Build e testes automatizados em **Windows e Linux**.
+* Automated build and tests on **Windows and Linux**.
 
-## 12. Roadmap sugerido
+## 12. Suggested roadmap
 
-### M0 — Pesquisa e prova de conceito (Guia de início imediato)
+### M0 — Research and proof of concept (Immediate start guide)
 
-* Criar workspace mínimo (`scanner-core`, `scanner-escl`, `scanner-cli`).
+* Create a minimal workspace (`scanner-core`, `scanner-escl`, `scanner-cli`).
 
-* Validar eSCL/AirScan na impressora em rede (testando descoberta mDNS e conexão direta por IP entre Wi-Fi e cabo, tanto HTTP quanto HTTPS/TOFU).
+* Validate eSCL/AirScan on the network printer (testing mDNS discovery and direct IP connection between Wi-Fi and cable, both HTTP and HTTPS/TOFU).
 
-* Consultar `ScannerCapabilities` e documentar o XML real retornado pelo equipamento.
+* Query `ScannerCapabilities` and document the real XML returned by the device.
 
-* Digitalizar uma página em streaming e salvar em PDF/JPEG.
+* Scan one page via streaming and save it as PDF/JPEG.
 
-**Critério de saída:** uma página real digitalizada em streaming por linha de comando.
+**Exit criterion:** one real page scanned via streaming from the command line.
 
-### M1 — Núcleo e CLI
+### M1 — Core and CLI
 
-* Modelos, traits de streaming, taxonomia de erros e máquina de estados.
+* Models, streaming traits, error taxonomy and state machine.
 
-* `JobManager` com fila por dispositivo e escrita atômica com SHA-256.
+* `JobManager` with per-device queue and atomic writes with SHA-256.
 
-* CLI para listar, adicionar por IP, confiar em certificado, consultar capacidades, digitalizar (flatbed e ADF) e cancelar.
+* CLI to list, add by IP, trust a certificate, query capabilities, scan (flatbed and ADF) and cancel.
 
-**Critério de saída:** fluxo flatbed e ADF multipágina funcionando por CLI com testes contra mock eSCL.
+**Exit criterion:** flatbed and multi-page ADF flow working from the CLI with tests against the eSCL mock.
 
-### M2 — API local
+### M2 — Local API
 
-* Servidor HTTP (`axum`), autenticação via `auth.token`, OpenAPI e RFC 9457.
+* HTTP server (`axum`), authentication via `auth.token`, OpenAPI and RFC 9457.
 
-* Endpoints de dispositivos, jobs, artefatos (streaming) e montagem de documentos.
+* Endpoints for devices, jobs, artifacts (streaming) and document assembly.
 
-* SSE de progresso.
+* Progress SSE.
 
-**Critério de saída:** um consumidor externo completa um trabalho e monta um PDF pela API.
+**Exit criterion:** an external consumer completes a job and assembles a PDF through the API.
 
 ### M3 — GUI MVP
 
-* Aplicativo desktop (Windows e Linux) consumindo a API local.
+* Desktop application (Windows and Linux) consuming the local API.
 
-* Descoberta, adição manual por IP, aprovação TOFU, configurações, progresso, miniaturas e montagem de páginas.
+* Discovery, manual addition by IP, TOFU approval, settings, progress, thumbnails and page assembly.
 
-**Critério de saída:** uso diário sem CLI.
+**Exit criterion:** daily use without the CLI.
 
-### M4 — Protocolos de rede adicionais e Hardening
+### M4 — Additional network protocols and hardening
 
-* WSD/WS-Scan e IPP Scan, conforme necessidade de compatibilidade.
+* WSD/WS-Scan and IPP Scan, according to compatibility needs.
 
-* Testes de carga, fuzzing e empacotamento para **Windows** (ZIP portátil) e **Linux** (AppImage/`.deb`/binário).
+* Load tests, fuzzing and packaging for **Windows** (portable ZIP) and **Linux** (AppImage/`.deb`/binary).
 
-**Critério de saída:** release beta pública e matriz de compatibilidade documentada.
+**Exit criterion:** public beta release and documented compatibility matrix.
 
-## 13. Riscos e mitigações
+## 13. Risks and mitigations
 
-| Risco | Impacto | Mitigação |
+| Risk | Impact | Mitigation |
 | --- | --- | --- |
-| Multicast mDNS bloqueado entre Wi-Fi e Ethernet | Alto | Suporte nativo a inclusão manual por IP (`scanner add`) + cache persistente + diagnóstico no `scanner doctor`. |
-| Fragmentação de protocolos de rede | Alto | Começar por eSCL; adaptadores isolados; matriz de compatibilidade. |
-| Certificados autoassinados em rede | Alto | Suporte a `_uscans._tcp` com política TOFU e pinning local por dispositivo. |
-| Arquivos grandes em ADF | Médio | Streaming ponta a ponta no trait e na API; escrita atômica. |
-| API local exposta sem querer | Alto | Loopback por padrão; token local; opt-in explícito com TLS para LAN. |
-| Escopo crescer para gestão documental | Médio | Não objetivos explícitos; integração via API. |
+| mDNS multicast blocked between Wi-Fi and Ethernet | High | Native support for manual addition by IP (`scanner add`) + persistent cache + diagnostics in `scanner doctor`. |
+| Network protocol fragmentation | High | Start with eSCL; isolated adapters; compatibility matrix. |
+| Self-signed certificates on the network | High | Support for `_uscans._tcp` with TOFU policy and local pinning per device. |
+| Large files in ADF | Medium | End-to-end streaming in the trait and the API; atomic writes. |
+| Local API accidentally exposed | High | Loopback by default; local token; explicit opt-in with TLS for LAN. |
+| Scope growing into document management | Medium | Explicit non-goals; integration via API. |
 
-## 14. Decisões em aberto para fechar antes do M2/M3
+## 14. Open decisions to settle before M2/M3
 
-1. **Framework da API (M2):** `axum` (recomendado pela integração direta com `tokio`/`tower`/`utoipa`).
+1. **API framework (M2):** `axum` (recommended for its direct integration with `tokio`/`tower`/`utoipa`).
 
-2. **Framework da GUI (M3):** Tauri, Slint ou egui.
+2. **GUI framework (M3):** Tauri, Slint or egui.
 
-3. **Persistência pós-MVP:** manter arquivos JSON ou migrar metadados para SQLite.
+3. **Post-MVP persistence:** keep JSON files or migrate metadata to SQLite.
 
-4. **Formatos extras:** suporte a TIFF/WebP após PDF/JPEG/PNG.
+4. **Extra formats:** TIFF/WebP support after PDF/JPEG/PNG.
 
-## 15. Apêndice — exemplo de uso da biblioteca (Streaming)
+## 15. Appendix — library usage example (Streaming)
 
 ```rust
 use futures_util::StreamExt;
@@ -962,7 +962,7 @@ async fn main() -> anyhow::Result<()> {
     let backend = EsclBackend::from_uri("http://192.168.1.50/eSCL")?;
 
     let capabilities = backend.capabilities().await?;
-    println!("origens: {:?}", capabilities.sources);
+    println!("sources: {:?}", capabilities.sources);
 
     let job_id = backend
         .start_scan(ScanRequest {
@@ -976,7 +976,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut page_num = 1;
     while let Some(mut doc) = backend.next_document(&job_id).await? {
-        let mut file = File::create(format!("pagina_{page_num}.pdf")).await?;
+        let mut file = File::create(format!("page_{page_num}.pdf")).await?;
         while let Some(chunk) = doc.stream.next().await {
             file.write_all(&chunk?).await?;
         }
@@ -988,24 +988,24 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-## 16. Apêndice — glossário
+## 16. Appendix — glossary
 
-* **ADF:** alimentador automático de documentos.
+* **ADF:** automatic document feeder.
 
-* **Duplex:** digitalização frente e verso.
+* **Duplex:** front and back scanning.
 
-* **eSCL/AirScan:** protocolo HTTP/HTTPS + XML para scanners em rede.
+* **eSCL/AirScan:** HTTP/HTTPS + XML protocol for network scanners.
 
-* **TOFU:** *Trust On First Use* — modelo de confiança em que o fingerprint de um certificado autoassinado é aprovado pelo usuário no primeiro contato e fixado localmente.
+* **TOFU:** *Trust On First Use* — trust model in which the fingerprint of a self-signed certificate is approved by the user on first contact and pinned locally.
 
-* **WSD/WS-Scan:** Web Services on Devices, padrão de rede do ecossistema Windows.
+* **WSD/WS-Scan:** Web Services on Devices, a network standard of the Windows ecosystem.
 
-* **IPP Scan:** extensão de digitalização em rede do protocolo IPP.
+* **IPP Scan:** network scanning extension of the IPP protocol.
 
-* **Job:** trabalho de digitalização.
+* **Job:** scan job.
 
-* **Artifact:** arquivo bruto produzido por um job.
+* **Artifact:** raw file produced by a job.
 
-* **Document:** sessão de montagem composta por páginas ordenadas de um ou mais artefatos.
+* **Document:** assembly session composed of ordered pages from one or more artifacts.
 
-* **Preset:** conjunto nomeado de configurações.
+* **Preset:** named set of settings.
