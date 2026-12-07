@@ -21,4 +21,6 @@ categories = ["command-line-utilities", "hardware-support"]
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 futures-core = "0.3"
+roxmltree = "0.20"
+stepbrother-core = { path = "crates/stepbrother-core" }
 thiserror = "2.0"

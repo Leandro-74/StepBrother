@@ -4,6 +4,12 @@
 //! discovery, `ScannerCapabilities`, `ScanJobs`, `NextDocument` streaming,
 //! cancellation and TLS trust-on-first-use.
 
+pub mod capabilities;
+pub mod status;
+
+pub use capabilities::{Capabilities, SourceCapabilities};
+pub use status::{AdfState, ScannerState, ScannerStatus};
+
 /// Default path prefix exposed by eSCL devices.
 pub const DEFAULT_ESCL_PATH: &str = "/eSCL";
 

@@ -12,3 +12,5 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+roxmltree.workspace = true
+stepbrother-core.workspace = true
