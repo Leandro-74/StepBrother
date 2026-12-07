@@ -5,6 +5,8 @@
 
 pub mod error;
 pub mod model;
+pub mod stream;
 
 pub use error::{Result, ScannerError};
 pub use model::{ColorMode, DeviceId, ScanSettings, ScanSource};
+pub use stream::{ByteStream, DocumentStream};

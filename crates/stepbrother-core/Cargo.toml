@@ -12,4 +12,6 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+bytes.workspace = true
+futures-core.workspace = true
 thiserror.workspace = true
