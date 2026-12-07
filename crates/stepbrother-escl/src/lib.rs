@@ -5,9 +5,11 @@
 //! cancellation and TLS trust-on-first-use.
 
 pub mod capabilities;
+pub mod settings;
 pub mod status;
 
 pub use capabilities::{Capabilities, SourceCapabilities};
+pub use settings::scan_settings_xml;
 pub use status::{AdfState, ScannerState, ScannerStatus};
 
 /// Default path prefix exposed by eSCL devices.
