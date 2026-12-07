@@ -47,6 +47,7 @@ pub struct ScanSettings {
     pub resolution_dpi: u32,
     pub color_mode: ColorMode,
     pub page_size: String,
+    pub output_format: String,
 }
 
 #[cfg(test)]
