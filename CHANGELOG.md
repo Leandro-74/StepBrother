@@ -20,3 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (503 retry, 404 end of batch) and cancellation.
 - CLI subcommands `doctor`, `capabilities`, `status` and `scan`, streaming
   pages to disk (single file for platen, numbered files for ADF).
+- Interactive terminal UI (`tui` subcommand) with ratatui/crossterm:
+  connect, capabilities and status panels, scan settings form, progress
+  log and cancellation. The last connected device URL is persisted in a
+  TOML config file.

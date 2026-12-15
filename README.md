@@ -24,7 +24,7 @@ The project starts with eSCL/AirScan because it is the most common open protocol
 - Scan from flatbed, ADF simplex and ADF duplex sources.
 - Assemble multipage documents from scanned pages. (planned)
 - Expose a versioned local HTTP API with OpenAPI documentation. (planned)
-- Run from a CLI or a desktop GUI. (desktop GUI planned)
+- Run from a CLI or an interactive terminal UI. (desktop GUI planned)
 - Work offline with no cloud account and no telemetry.
 
 The current milestone (M0) includes the workspace skeleton, the core domain model, the eSCL/AirScan adapter, and the `doctor`, `capabilities`, `status` and `scan` CLI commands. Network discovery, the local HTTP API and the desktop GUI are planned for later milestones.
@@ -59,7 +59,7 @@ cargo build --workspace
 cargo run -p stepbrother-cli -- --help
 ```
 
-The command prints the available subcommands. `doctor` prints the version, development stage, operating system and architecture. The `capabilities`, `status` and `scan` commands talk to an eSCL scanner over the network.
+The command prints the available subcommands. `doctor` prints the version, development stage, operating system and architecture. The `capabilities`, `status` and `scan` commands talk to an eSCL scanner over the network. The `tui` command opens an interactive terminal UI for the same operations.
 
 ### First run
 
@@ -78,6 +78,7 @@ The command prints the available subcommands. `doctor` prints the version, devel
 - `capabilities --device <url>`: prints scanner capabilities per source.
 - `status --device <url>`: prints the current scanner state.
 - `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source`, `--dpi`, `--format`, `--color` and `--page-size`.
+- `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start.
 
 ## Project structure
 

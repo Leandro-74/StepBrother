@@ -7,6 +7,9 @@ use stepbrother_core::{ColorMode, DocumentStream, ScanSettings, ScanSource};
 use stepbrother_escl::EsclClient;
 use tokio::io::AsyncWriteExt;
 
+mod config;
+mod tui;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "stepbrother",
@@ -68,6 +71,14 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+
+    /// Open the interactive terminal UI.
+    Tui {
+        /// Scanner base URL, for example http://192.0.2.50.
+        /// Defaults to the URL saved in the config file.
+        #[arg(long)]
+        device: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -88,20 +99,20 @@ impl From<SourceArg> for ScanSource {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum FormatArg {
+pub(crate) enum FormatArg {
     Jpeg,
     Pdf,
 }
 
 impl FormatArg {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Jpeg => "jpeg",
             Self::Pdf => "pdf",
         }
     }
 
-    fn extension(self) -> &'static str {
+    pub(crate) fn extension(self) -> &'static str {
         match self {
             Self::Jpeg => "jpg",
             Self::Pdf => "pdf",
@@ -278,6 +289,9 @@ async fn main() -> Result<()> {
             }
             println!("Scanned {} page(s)", page - 1);
         }
+        Some(Command::Tui { device }) => {
+            tui::run(device).await?;
+        }
         None => {
             println!("stepbrother {} - use --help", env!("CARGO_PKG_VERSION"));
         }
@@ -339,7 +353,7 @@ fn validate_output_extension(out: &Path, format: FormatArg) -> Result<()> {
     Ok(())
 }
 
-fn content_type_extension(content_type: &str) -> Option<&'static str> {
+pub(crate) fn content_type_extension(content_type: &str) -> Option<&'static str> {
     let mime = content_type
         .split(';')
         .next()
@@ -355,7 +369,7 @@ fn content_type_extension(content_type: &str) -> Option<&'static str> {
     }
 }
 
-fn output_path(out: &Path, page: u32, source: ScanSource, extension: &str) -> PathBuf {
+pub(crate) fn output_path(out: &Path, page: u32, source: ScanSource, extension: &str) -> PathBuf {
     if source == ScanSource::Platen {
         if out.extension().is_some() {
             let mut path = out.to_path_buf();

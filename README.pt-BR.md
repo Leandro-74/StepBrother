@@ -24,7 +24,7 @@ O projeto começa com eSCL/AirScan porque é o protocolo aberto mais comum em sc
 - Digitalizar no vidro, no ADF simplex e no ADF duplex.
 - Montar documentos com várias páginas a partir das páginas digitalizadas. (planejado)
 - Expor uma API HTTP local versionada com documentação OpenAPI. (planejado)
-- Operar por CLI ou por aplicativo desktop. (aplicativo desktop planejado)
+- Operar por CLI ou por interface terminal interativa. (aplicativo desktop planejado)
 - Funcionar offline, sem conta na nuvem e sem telemetria.
 
 O marco atual (M0) inclui o esqueleto do espaço de trabalho, o modelo de domínio do núcleo, o adaptador eSCL/AirScan e os comandos de CLI `doctor`, `capabilities`, `status` e `scan`. A descoberta na rede, a API HTTP local e o aplicativo desktop estão planejados para marcos posteriores.
@@ -59,7 +59,7 @@ cargo build --workspace
 cargo run -p stepbrother-cli -- --help
 ```
 
-O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o estágio de desenvolvimento, o sistema operacional e a arquitetura. Os comandos `capabilities`, `status` e `scan` conversam com um scanner eSCL pela rede.
+O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o estágio de desenvolvimento, o sistema operacional e a arquitetura. Os comandos `capabilities`, `status` e `scan` conversam com um scanner eSCL pela rede. O comando `tui` abre uma interface terminal interativa para as mesmas operações.
 
 ### Primeira execução
 
@@ -78,6 +78,7 @@ O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o est
 - `capabilities --device <url>`: mostra as capacidades do scanner por fonte.
 - `status --device <url>`: mostra o estado atual do scanner.
 - `scan --device <url> --out <path>`: digitaliza páginas para um arquivo (vidro) ou arquivos numerados (ADF). Opções: `--source`, `--dpi`, `--format`, `--color` e `--page-size`.
+- `tui [--device <url>]`: abre a interface terminal interativa. A última URL de scanner conectado é salva em um arquivo de configuração TOML (`%APPDATA%\StepBrother\config.toml` no Windows, `~/.config/stepbrother/config.toml` no Linux) e reutilizada na próxima abertura.
 
 ## Estrutura do projeto
 
