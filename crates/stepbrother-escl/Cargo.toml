@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 futures-util.workspace = true
+mdns-sd.workspace = true
 reqwest.workspace = true
 roxmltree.workspace = true
 stepbrother-core.workspace = true

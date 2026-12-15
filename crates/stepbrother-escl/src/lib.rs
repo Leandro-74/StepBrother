@@ -6,11 +6,13 @@
 
 pub mod capabilities;
 pub mod client;
+pub mod discovery;
 pub mod settings;
 pub mod status;
 
 pub use capabilities::{Capabilities, SourceCapabilities};
 pub use client::EsclClient;
+pub use discovery::{DiscoveredScanner, discover};
 pub use settings::scan_settings_xml;
 pub use status::{AdfState, ScannerState, ScannerStatus};
 
