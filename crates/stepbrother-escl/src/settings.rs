@@ -35,9 +35,10 @@ pub fn scan_settings_xml(capabilities: &Capabilities, settings: &ScanSettings) -
 
     let (width, height) =
         page_dimensions(&settings.page_size, source.max_width, source.max_height)?;
+    // The eSCL wire value for the document feeder is "Feeder".
     let input_source = match settings.source {
         ScanSource::Platen => "Platen",
-        ScanSource::AdfSimplex | ScanSource::AdfDuplex => "ADF",
+        ScanSource::AdfSimplex | ScanSource::AdfDuplex => "Feeder",
     };
     let duplex = settings.source == ScanSource::AdfDuplex;
     let color_mode = match settings.color_mode {
@@ -51,27 +52,33 @@ pub fn scan_settings_xml(capabilities: &Capabilities, settings: &ScanSettings) -
         capabilities.version.as_str()
     };
 
+    // Element names, namespaces and order follow the wire format used by
+    // established eSCL clients; several devices silently fall back to
+    // default settings when they do not match.
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">\n");
+    xml.push_str("<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\" xmlns:escl=\"http://schemas.hp.com/imaging/escl/2011/05/03\">\n");
     xml.push_str(&format!(
         "  <pwg:Version>{}</pwg:Version>\n",
         escape_xml(version)
     ));
     xml.push_str("  <pwg:ScanRegions>\n");
     xml.push_str("    <pwg:ScanRegion>\n");
-    xml.push_str(&format!("      <pwg:Height>{height}</pwg:Height>\n"));
-    xml.push_str(&format!("      <pwg:Width>{width}</pwg:Width>\n"));
+    xml.push_str(
+        "      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>\n",
+    );
     xml.push_str("      <pwg:XOffset>0</pwg:XOffset>\n");
     xml.push_str("      <pwg:YOffset>0</pwg:YOffset>\n");
+    xml.push_str(&format!("      <pwg:Width>{width}</pwg:Width>\n"));
+    xml.push_str(&format!("      <pwg:Height>{height}</pwg:Height>\n"));
     xml.push_str("    </pwg:ScanRegion>\n");
     xml.push_str("  </pwg:ScanRegions>\n");
     xml.push_str(&format!(
         "  <pwg:InputSource>{input_source}</pwg:InputSource>\n"
     ));
-    if duplex {
-        xml.push_str("  <pwg:Duplex>true</pwg:Duplex>\n");
-    }
+    xml.push_str(&format!(
+        "  <scan:ColorMode>{color_mode}</scan:ColorMode>\n"
+    ));
     xml.push_str(&format!(
         "  <pwg:DocumentFormat>{format}</pwg:DocumentFormat>\n"
     ));
@@ -79,14 +86,16 @@ pub fn scan_settings_xml(capabilities: &Capabilities, settings: &ScanSettings) -
         "  <scan:DocumentFormatExt>{format}</scan:DocumentFormatExt>\n"
     ));
     xml.push_str(&format!(
-        "  <pwg:XResolution>{}</pwg:XResolution>\n",
+        "  <scan:XResolution>{}</scan:XResolution>\n",
         settings.resolution_dpi
     ));
     xml.push_str(&format!(
-        "  <pwg:YResolution>{}</pwg:YResolution>\n",
+        "  <scan:YResolution>{}</scan:YResolution>\n",
         settings.resolution_dpi
     ));
-    xml.push_str(&format!("  <pwg:ColorMode>{color_mode}</pwg:ColorMode>\n"));
+    if settings.source != ScanSource::Platen {
+        xml.push_str(&format!("  <scan:Duplex>{duplex}</scan:Duplex>\n"));
+    }
     xml.push_str("</scan:ScanSettings>\n");
 
     Ok(xml)
@@ -224,9 +233,13 @@ mod tests {
         assert!(xml.contains("<pwg:InputSource>Platen</pwg:InputSource>"));
         assert!(xml.contains("<pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>"));
         assert!(xml.contains("<scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt>"));
+        assert!(xml.contains("escl:ThreeHundredthsOfInches"));
         assert!(xml.contains("<pwg:Width>2481</pwg:Width>"));
         assert!(xml.contains("<pwg:Height>3507</pwg:Height>"));
-        assert!(xml.contains("<pwg:ColorMode>RGB24</pwg:ColorMode>"));
+        assert!(xml.contains("<scan:ColorMode>RGB24</scan:ColorMode>"));
+        assert!(xml.contains("<scan:XResolution>200</scan:XResolution>"));
+        assert!(xml.contains("<scan:YResolution>200</scan:YResolution>"));
+        assert!(!xml.contains("Duplex"));
     }
 
     #[test]
@@ -237,9 +250,9 @@ mod tests {
         )
         .expect("valid settings");
 
-        assert!(xml.contains("<pwg:InputSource>ADF</pwg:InputSource>"));
+        assert!(xml.contains("<pwg:InputSource>Feeder</pwg:InputSource>"));
         assert!(xml.contains("<pwg:DocumentFormat>application/pdf</pwg:DocumentFormat>"));
-        assert!(!xml.contains("<pwg:Duplex>true</pwg:Duplex>"));
+        assert!(xml.contains("<scan:Duplex>false</scan:Duplex>"));
     }
 
     #[test]
