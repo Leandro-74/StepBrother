@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -412,11 +413,24 @@ async fn main() -> Result<()> {
             stepbrother_api::serve(&host, port, token).await?;
         }
         None => {
-            println!("stepbrother {} - use --help", env!("CARGO_PKG_VERSION"));
+            if bare_run_opens_tui(
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+            ) {
+                // Launched interactively (including by double-click):
+                // open the TUI instead of printing one line and exiting.
+                tui::run(None).await?;
+            } else {
+                println!("stepbrother {} - use --help", env!("CARGO_PKG_VERSION"));
+            }
         }
     }
 
     Ok(())
+}
+
+fn bare_run_opens_tui(stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    stdin_is_terminal && stdout_is_terminal
 }
 
 async fn save_document(
@@ -693,6 +707,14 @@ mod tests {
 
         let path = output_path(Path::new("scans"), 2, ScanSource::AdfSimplex, "pdf");
         assert_eq!(path, PathBuf::from("scans/page-2.pdf"));
+    }
+
+    #[test]
+    fn bare_run_opens_tui_only_in_an_interactive_terminal() {
+        assert!(bare_run_opens_tui(true, true));
+        assert!(!bare_run_opens_tui(true, false));
+        assert!(!bare_run_opens_tui(false, true));
+        assert!(!bare_run_opens_tui(false, false));
     }
 
     #[test]

@@ -61,7 +61,7 @@ cargo build --workspace
 cargo run -p stepbrother-cli -- --help
 ```
 
-O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o estágio de desenvolvimento, o sistema operacional e a arquitetura. O comando `discover` apenas escuta passivamente anúncios mDNS e nunca se conecta a um equipamento. Os comandos `capabilities`, `status` e `scan` conversam com um scanner eSCL pela rede. O comando `tui` abre uma interface terminal interativa para as mesmas operações.
+O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o estágio de desenvolvimento, o sistema operacional e a arquitetura. O comando `discover` apenas escuta passivamente anúncios mDNS e nunca se conecta a um equipamento. Os comandos `capabilities`, `status` e `scan` conversam com um scanner eSCL pela rede. O comando `tui` abre uma interface terminal interativa para as mesmas operações. Executar `stepbrother` sem subcomando num terminal também abre a TUI (inclusive por duplo clique no executável); com saída redirecionada, imprime a linha de versão e sai, sem afetar scripts.
 
 ### Primeira execução
 
