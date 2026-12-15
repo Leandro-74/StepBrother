@@ -125,6 +125,7 @@ enum Action {
     ScanAnotherPage,
     DiscardPages,
     Discover,
+    CyclePreset,
 }
 
 #[derive(Debug)]
@@ -173,6 +174,8 @@ struct App {
     discovery_results: Vec<DiscoveredScanner>,
     discovery_selected: usize,
     discovery_rx: Option<oneshot::Receiver<Result<Vec<DiscoveredScanner>>>>,
+    presets: Vec<config::PresetConfig>,
+    preset_idx: usize,
 }
 
 impl App {
@@ -200,6 +203,8 @@ impl App {
             discovery_results: Vec::new(),
             discovery_selected: 0,
             discovery_rx: None,
+            presets: Vec::new(),
+            preset_idx: 0,
         }
     }
 
@@ -217,6 +222,61 @@ impl App {
 
     fn is_text_focus(&self) -> bool {
         self.focus.is_text()
+    }
+
+    fn apply_next_preset(&mut self) {
+        if self.presets.is_empty() {
+            self.log("No presets defined in the config file.");
+            return;
+        }
+        let preset = self.presets[self.preset_idx % self.presets.len()].clone();
+        self.preset_idx += 1;
+
+        if let Some(device_url) = &preset.device_url {
+            self.device_input = device_url.clone();
+        }
+        if let Some(source) = preset.source.as_deref() {
+            match source.trim().to_ascii_lowercase().as_str() {
+                "auto" => self.source_idx = 0,
+                "platen" => self.source_idx = 1,
+                "adf" => self.source_idx = 2,
+                "adf-duplex" | "adf_duplex" => self.source_idx = 3,
+                other => self.log(format!(
+                    "Preset '{}': invalid source '{other}', kept.",
+                    preset.name
+                )),
+            }
+        }
+        if let Some(dpi) = preset.dpi {
+            self.dpi_input = dpi.to_string();
+        }
+        if let Some(color) = preset.color.as_deref() {
+            match color.trim().to_ascii_lowercase().as_str() {
+                "color" => self.color_idx = 0,
+                "grayscale" => self.color_idx = 1,
+                "black-and-white" | "black_and_white" => self.color_idx = 2,
+                other => self.log(format!(
+                    "Preset '{}': invalid color '{other}', kept.",
+                    preset.name
+                )),
+            }
+        }
+        if let Some(page_size) = preset.page_size.as_deref() {
+            match PAGE_SIZES
+                .iter()
+                .position(|item| item.eq_ignore_ascii_case(page_size.trim()))
+            {
+                Some(position) => self.page_size_idx = position,
+                None => self.log(format!(
+                    "Preset '{}': invalid page_size '{page_size}', kept.",
+                    preset.name
+                )),
+            }
+        }
+        if let Some(output_dir) = &preset.output_dir {
+            self.out_input = output_dir.clone();
+        }
+        self.log(format!("Applied preset '{}'.", preset.name));
     }
 
     fn handle_discovery_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -343,6 +403,7 @@ impl App {
                 KeyCode::Char('s') | KeyCode::Char('S') => Some(Action::StartScan),
                 KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RefreshStatus),
                 KeyCode::Char('d') | KeyCode::Char('D') => Some(Action::Discover),
+                KeyCode::Char('p') | KeyCode::Char('P') => Some(Action::CyclePreset),
                 KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('c') => Some(Action::Quit),
                 _ => None,
             };
@@ -727,9 +788,10 @@ pub(crate) async fn run(device: Option<String>) -> Result<()> {
     let saved = config::load();
     let initial = device
         .filter(|value| !value.trim().is_empty())
-        .or(saved.device_url)
+        .or_else(|| saved.device_url.clone())
         .unwrap_or_default();
     let mut app = App::new(initial);
+    app.presets = saved.presets;
 
     enable_raw_mode().context("failed to enable terminal raw mode")?;
     let mut stdout = io::stdout();
@@ -802,6 +864,7 @@ async fn event_loop(
                 app.discovery_open = true;
                 app.start_discovery();
             }
+            Some(Action::CyclePreset) => app.apply_next_preset(),
             None => {}
         }
 
@@ -828,9 +891,9 @@ async fn connect(app: &mut App) {
     match client.capabilities().await {
         Ok(capabilities) => {
             app.log(format!("Connected to {}.", capabilities.make_and_model));
-            let saved = config::Config {
-                device_url: Some(client.base_url().to_string()),
-            };
+            // Reload first so presets in the file are preserved.
+            let mut saved = config::load();
+            saved.device_url = Some(client.base_url().to_string());
             match config::save(&saved) {
                 Ok(()) => app.log("Device URL saved to the config file."),
                 Err(error) => app.log(format!("Warning: could not save config: {error:#}")),
@@ -1206,7 +1269,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     );
 
     let footer = Paragraph::new(
-        "Tab: next field | Enter: connect / confirm | Left/Right: change value | Ctrl+S: scan | Ctrl+R: refresh | Ctrl+D: discover | Esc: cancel or quit | Ctrl+Q: quit",
+        "Tab: next field | Enter: connect / confirm | Left/Right: change value | Ctrl+S: scan | Ctrl+R: refresh | Ctrl+D: discover | Ctrl+P: preset | Esc: cancel or quit | Ctrl+Q: quit",
     )
     .alignment(Alignment::Center)
     .block(Block::default().borders(Borders::ALL));
@@ -1491,6 +1554,44 @@ mod tests {
         assert_eq!(visible_range(30, 0, 12), (0, 12));
         assert_eq!(visible_range(30, 29, 12), (18, 30));
         assert_eq!(visible_range(30, 15, 12), (15, 27));
+    }
+
+    #[test]
+    fn ctrl_p_cycles_presets_into_the_form() {
+        let mut app = App::new(String::new());
+        app.presets = vec![
+            config::PresetConfig {
+                name: "office".to_owned(),
+                device_url: Some("http://192.0.2.50".to_owned()),
+                source: Some("adf".to_owned()),
+                dpi: Some(300),
+                color: Some("grayscale".to_owned()),
+                page_size: Some("letter".to_owned()),
+                format: Some("pdf".to_owned()),
+                output_dir: Some("scans".to_owned()),
+            },
+            config::PresetConfig {
+                name: "quick".to_owned(),
+                dpi: Some(100),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            Some(Action::CyclePreset)
+        );
+        app.apply_next_preset();
+        assert_eq!(app.device_input, "http://192.0.2.50");
+        assert_eq!(SOURCE_CHOICES[app.source_idx], SourceChoice::Adf);
+        assert_eq!(app.dpi_input, "300");
+        assert_eq!(COLOR_MODES[app.color_idx], ColorMode::Grayscale);
+        assert_eq!(PAGE_SIZES[app.page_size_idx], "letter");
+        assert_eq!(app.out_input, "scans");
+
+        app.apply_next_preset();
+        assert_eq!(app.dpi_input, "100");
+        assert!(app.log.iter().any(|line| line.contains("quick")));
     }
 
     #[test]

@@ -53,33 +53,39 @@ enum Command {
     /// Scan pages from a network scanner.
     Scan {
         /// Scanner base URL, for example http://192.0.2.50.
+        /// Can also come from the preset.
         #[arg(long)]
-        device: String,
+        device: Option<String>,
+
+        /// Named preset from the config file. Explicit arguments override it.
+        #[arg(long)]
+        preset: Option<String>,
 
         /// Input source. `auto` uses the ADF when paper is loaded, otherwise the platen.
-        #[arg(long, value_enum, default_value_t = SourceArg::Platen)]
-        source: SourceArg,
+        #[arg(long, value_enum)]
+        source: Option<SourceArg>,
 
         /// Resolution in dots per inch.
-        #[arg(long, default_value_t = 200)]
-        dpi: u32,
+        #[arg(long)]
+        dpi: Option<u32>,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = FormatArg::Jpeg)]
-        format: FormatArg,
+        #[arg(long, value_enum)]
+        format: Option<FormatArg>,
 
         /// Color mode.
-        #[arg(long, value_enum, default_value_t = ColorArg::Color)]
-        color: ColorArg,
+        #[arg(long, value_enum)]
+        color: Option<ColorArg>,
 
         /// Page size.
-        #[arg(long, value_enum, default_value_t = PageSizeArg::A4)]
-        page_size: PageSizeArg,
+        #[arg(long, value_enum)]
+        page_size: Option<PageSizeArg>,
 
         /// Output file for the platen or output directory for the ADF.
         /// A path with an extension is treated as a file.
+        /// Can also come from the preset (`output_dir`).
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
     },
 
     /// Open the interactive terminal UI.
@@ -91,7 +97,7 @@ enum Command {
     },
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum SourceArg {
     Auto,
     Platen,
@@ -119,7 +125,7 @@ pub(crate) fn auto_source(adf_state: Option<AdfState>) -> ScanSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum FormatArg {
     Jpeg,
     Pdf,
@@ -141,7 +147,7 @@ impl FormatArg {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ColorArg {
     Color,
     Grayscale,
@@ -158,7 +164,7 @@ impl From<ColorArg> for ColorMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum PageSizeArg {
     A4,
     A5,
@@ -255,6 +261,7 @@ async fn main() -> Result<()> {
         }
         Some(Command::Scan {
             device,
+            preset,
             source,
             dpi,
             format,
@@ -262,9 +269,42 @@ async fn main() -> Result<()> {
             page_size,
             out,
         }) => {
-            if dpi == 0 {
-                bail!("dpi must be greater than 0");
-            }
+            let loaded_config = config::load();
+            let preset_config = match &preset {
+                Some(name) => Some(loaded_config.preset(name).with_context(|| {
+                    if loaded_config.presets.is_empty() {
+                        format!("unknown preset '{name}' (the config file defines no presets)")
+                    } else {
+                        let available = loaded_config
+                            .presets
+                            .iter()
+                            .map(|item| item.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("unknown preset '{name}' (available: {available})")
+                    }
+                })?),
+                None => None,
+            };
+            let ScanOptions {
+                device,
+                source: source_arg,
+                dpi,
+                format,
+                color,
+                page_size,
+                out,
+            } = resolve_scan_options(
+                device,
+                out,
+                source,
+                dpi,
+                format,
+                color,
+                page_size,
+                preset_config,
+            )?;
+
             validate_output_extension(&out, format)?;
 
             let client = EsclClient::new(&device).context("invalid scanner URL")?;
@@ -272,7 +312,7 @@ async fn main() -> Result<()> {
                 .capabilities()
                 .await
                 .context("failed to read scanner capabilities")?;
-            let source: ScanSource = match source {
+            let source: ScanSource = match source_arg {
                 SourceArg::Auto => {
                     let status = client
                         .status()
@@ -397,6 +437,134 @@ async fn save_document(
     Ok(bytes)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ScanOptions {
+    device: String,
+    source: SourceArg,
+    dpi: u32,
+    format: FormatArg,
+    color: ColorArg,
+    page_size: PageSizeArg,
+    out: PathBuf,
+}
+
+/// Resolves scan options with precedence: explicit argument > preset > default.
+#[allow(clippy::too_many_arguments)]
+fn resolve_scan_options(
+    device: Option<String>,
+    out: Option<PathBuf>,
+    source: Option<SourceArg>,
+    dpi: Option<u32>,
+    format: Option<FormatArg>,
+    color: Option<ColorArg>,
+    page_size: Option<PageSizeArg>,
+    preset: Option<&config::PresetConfig>,
+) -> Result<ScanOptions> {
+    let device = device
+        .or_else(|| preset.and_then(|preset| preset.device_url.clone()))
+        .context("--device is required (and the preset does not define device_url)")?;
+    let out = out
+        .or_else(|| {
+            preset
+                .and_then(|preset| preset.output_dir.as_ref())
+                .map(PathBuf::from)
+        })
+        .context("--out is required (and the preset does not define output_dir)")?;
+    let source = match source {
+        Some(source) => source,
+        None => match preset.and_then(|preset| preset.source.as_deref()) {
+            Some(value) => preset_source(value, preset.expect("preset present"))?,
+            None => SourceArg::Platen,
+        },
+    };
+    let dpi = dpi
+        .or_else(|| preset.and_then(|preset| preset.dpi))
+        .unwrap_or(200);
+    if dpi == 0 {
+        bail!("dpi must be greater than 0");
+    }
+    let format = match format {
+        Some(format) => format,
+        None => match preset.and_then(|preset| preset.format.as_deref()) {
+            Some(value) => preset_format(value, preset.expect("preset present"))?,
+            None => FormatArg::Jpeg,
+        },
+    };
+    let color = match color {
+        Some(color) => color,
+        None => match preset.and_then(|preset| preset.color.as_deref()) {
+            Some(value) => preset_color(value, preset.expect("preset present"))?,
+            None => ColorArg::Color,
+        },
+    };
+    let page_size = match page_size {
+        Some(page_size) => page_size,
+        None => match preset.and_then(|preset| preset.page_size.as_deref()) {
+            Some(value) => preset_page_size(value, preset.expect("preset present"))?,
+            None => PageSizeArg::A4,
+        },
+    };
+
+    Ok(ScanOptions {
+        device,
+        source,
+        dpi,
+        format,
+        color,
+        page_size,
+        out,
+    })
+}
+
+fn preset_source(value: &str, preset: &config::PresetConfig) -> Result<SourceArg> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SourceArg::Auto),
+        "platen" => Ok(SourceArg::Platen),
+        "adf" => Ok(SourceArg::Adf),
+        "adf-duplex" | "adf_duplex" => Ok(SourceArg::AdfDuplex),
+        _ => bail!(
+            "preset '{}' has invalid source '{value}' (expected auto, platen, adf or adf-duplex)",
+            preset.name
+        ),
+    }
+}
+
+fn preset_color(value: &str, preset: &config::PresetConfig) -> Result<ColorArg> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "color" => Ok(ColorArg::Color),
+        "grayscale" => Ok(ColorArg::Grayscale),
+        "black-and-white" | "black_and_white" => Ok(ColorArg::BlackAndWhite),
+        _ => bail!(
+            "preset '{}' has invalid color '{value}' (expected color, grayscale or black-and-white)",
+            preset.name
+        ),
+    }
+}
+
+fn preset_format(value: &str, preset: &config::PresetConfig) -> Result<FormatArg> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => Ok(FormatArg::Jpeg),
+        "pdf" => Ok(FormatArg::Pdf),
+        _ => bail!(
+            "preset '{}' has invalid format '{value}' (expected jpeg or pdf)",
+            preset.name
+        ),
+    }
+}
+
+fn preset_page_size(value: &str, preset: &config::PresetConfig) -> Result<PageSizeArg> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "a4" => Ok(PageSizeArg::A4),
+        "a5" => Ok(PageSizeArg::A5),
+        "letter" => Ok(PageSizeArg::Letter),
+        "legal" => Ok(PageSizeArg::Legal),
+        _ => bail!(
+            "preset '{}' has invalid page_size '{value}' (expected a4, a5, letter or legal)",
+            preset.name
+        ),
+    }
+}
+
 fn validate_output_extension(out: &Path, format: FormatArg) -> Result<()> {
     if let Some(extension) = out.extension().and_then(|value| value.to_str()) {
         let extension = extension.to_ascii_lowercase();
@@ -519,6 +687,99 @@ mod tests {
         assert_eq!(auto_source(Some(AdfState::Empty)), ScanSource::Platen);
         assert_eq!(auto_source(Some(AdfState::Jam)), ScanSource::Platen);
         assert_eq!(auto_source(None), ScanSource::Platen);
+    }
+
+    fn office_preset() -> config::PresetConfig {
+        config::PresetConfig {
+            name: "office".to_owned(),
+            device_url: Some("http://192.0.2.50".to_owned()),
+            source: Some("adf".to_owned()),
+            dpi: Some(300),
+            color: Some("grayscale".to_owned()),
+            page_size: Some("letter".to_owned()),
+            format: Some("pdf".to_owned()),
+            output_dir: Some("scans".to_owned()),
+        }
+    }
+
+    #[test]
+    fn preset_fills_unspecified_options() {
+        let preset = office_preset();
+        let resolved =
+            resolve_scan_options(None, None, None, None, None, None, None, Some(&preset))
+                .expect("resolved");
+
+        assert_eq!(resolved.device, "http://192.0.2.50");
+        assert_eq!(resolved.source, SourceArg::Adf);
+        assert_eq!(resolved.dpi, 300);
+        assert_eq!(resolved.format, FormatArg::Pdf);
+        assert_eq!(resolved.color, ColorArg::Grayscale);
+        assert_eq!(resolved.page_size, PageSizeArg::Letter);
+        assert_eq!(resolved.out, PathBuf::from("scans"));
+    }
+
+    #[test]
+    fn explicit_arguments_override_the_preset() {
+        let preset = office_preset();
+        let resolved = resolve_scan_options(
+            Some("http://192.0.2.99".to_owned()),
+            Some(PathBuf::from("chosen.jpg")),
+            Some(SourceArg::Platen),
+            Some(100),
+            Some(FormatArg::Jpeg),
+            Some(ColorArg::Color),
+            Some(PageSizeArg::A5),
+            Some(&preset),
+        )
+        .expect("resolved");
+
+        assert_eq!(resolved.device, "http://192.0.2.99");
+        assert_eq!(resolved.source, SourceArg::Platen);
+        assert_eq!(resolved.dpi, 100);
+        assert_eq!(resolved.format, FormatArg::Jpeg);
+        assert_eq!(resolved.color, ColorArg::Color);
+        assert_eq!(resolved.page_size, PageSizeArg::A5);
+        assert_eq!(resolved.out, PathBuf::from("chosen.jpg"));
+    }
+
+    #[test]
+    fn defaults_apply_without_a_preset() {
+        let resolved = resolve_scan_options(
+            Some("http://192.0.2.50".to_owned()),
+            Some(PathBuf::from("scan.jpg")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("resolved");
+
+        assert_eq!(resolved.source, SourceArg::Platen);
+        assert_eq!(resolved.dpi, 200);
+        assert_eq!(resolved.format, FormatArg::Jpeg);
+        assert_eq!(resolved.color, ColorArg::Color);
+        assert_eq!(resolved.page_size, PageSizeArg::A4);
+    }
+
+    #[test]
+    fn invalid_preset_values_are_rejected() {
+        let mut preset = office_preset();
+        preset.color = Some("sepia".to_owned());
+        let error = resolve_scan_options(None, None, None, None, None, None, None, Some(&preset))
+            .expect_err("invalid color");
+        assert!(error.to_string().contains("invalid color"), "{error}");
+    }
+
+    #[test]
+    fn missing_device_and_output_are_rejected() {
+        let error = resolve_scan_options(None, None, None, None, None, None, None, None)
+            .expect_err("missing device");
+        assert!(
+            error.to_string().contains("--device is required"),
+            "{error}"
+        );
     }
 
     #[test]

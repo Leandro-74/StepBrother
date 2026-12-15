@@ -79,8 +79,25 @@ The command prints the available subcommands. `doctor` prints the version, devel
 - `discover [--timeout <secs>]`: passively lists eSCL scanners advertised over mDNS. No device is contacted.
 - `capabilities --device <url>`: prints scanner capabilities per source.
 - `status --device <url>`: prints the current scanner state.
-- `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source` (`platen`, `adf`, `adf-duplex` or `auto`, which uses the ADF when paper is loaded and the platen otherwise), `--dpi`, `--format`, `--color` and `--page-size`.
-- `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start. Scanned pages are captured as JPEG and kept in a temporary folder; when a batch finishes, a popup offers to save as JPG (single file, or a numbered-pages folder for multiple pages), save as a single multipage PDF, scan another page, or discard. The default output folder is `StepBrother` inside the Documents folder. The scan source defaults to `auto` (ADF when paper is loaded, platen otherwise) and can be changed in the settings form. Press `Ctrl+D` in the TUI to browse discovered scanners and fill the device field; discovery is passive and connects to nothing.
+- `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source` (`platen`, `adf`, `adf-duplex` or `auto`, which uses the ADF when paper is loaded and the platen otherwise), `--dpi`, `--format`, `--color` and `--page-size`. Add `--preset <name>` to fill the unspecified options from the config file; explicit arguments take precedence over the preset, which takes precedence over the built-in defaults.
+- `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start. Scanned pages are captured as JPEG and kept in a temporary folder; when a batch finishes, a popup offers to save as JPG (single file, or a numbered-pages folder for multiple pages), save as a single multipage PDF, scan another page, or discard. The default output folder is `StepBrother` inside the Documents folder. The scan source defaults to `auto` (ADF when paper is loaded, platen otherwise) and can be changed in the settings form. Press `Ctrl+D` in the TUI to browse discovered scanners and fill the device field; discovery is passive and connects to nothing. Press `Ctrl+P` to cycle the presets from the config file into the form.
+
+### Presets
+
+Presets are written by hand in the config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux). Every field is optional:
+
+```toml
+[[presets]]
+name = "office-docs"
+source = "auto"
+dpi = 300
+color = "grayscale"
+page_size = "a4"
+format = "pdf"
+output_dir = "C:\\Users\\you\\Documents\\StepBrother"
+```
+
+`device_url` can also be set per preset. In the TUI, the `format` field is ignored because the final format is chosen in the completion popup.
 
 ## Project structure
 

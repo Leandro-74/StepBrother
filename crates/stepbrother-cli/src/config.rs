@@ -9,6 +9,42 @@ pub(crate) struct Config {
     /// Last scanner URL that connected successfully.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_url: Option<String>,
+    /// Named scan presets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<PresetConfig>,
+}
+
+impl Config {
+    /// Returns the preset with the given name, if any.
+    pub(crate) fn preset(&self, name: &str) -> Option<&PresetConfig> {
+        self.presets.iter().find(|preset| preset.name == name)
+    }
+}
+
+/// A named set of scan defaults stored in the config file.
+///
+/// Every field is optional; unset fields fall back to the explicit CLI
+/// argument or the built-in default. String values are validated when
+/// the preset is applied (`auto|platen|adf|adf-duplex`,
+/// `color|grayscale|black-and-white`, `a4|a5|letter|legal`,
+/// `jpeg|pdf`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PresetConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
 }
 
 /// Loads the config file at [`config_path`].
@@ -102,11 +138,50 @@ mod tests {
     fn config_round_trips_through_toml() {
         let config = Config {
             device_url: Some("http://192.0.2.50/eSCL/".to_owned()),
+            presets: Vec::new(),
         };
 
         let text = toml::to_string(&config).expect("serialize");
         let parsed: Config = toml::from_str(&text).expect("parse");
 
+        assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn presets_round_trip_and_lookup_by_name() {
+        let text = r#"
+device_url = "http://192.0.2.50/eSCL/"
+
+[[presets]]
+name = "office-docs"
+device_url = "http://192.0.2.51/"
+source = "auto"
+dpi = 300
+color = "grayscale"
+page_size = "a4"
+format = "pdf"
+output_dir = "/tmp/scans"
+
+[[presets]]
+name = "quick-photo"
+dpi = 600
+"#;
+        let config: Config = toml::from_str(text).expect("parse");
+
+        assert_eq!(config.preset("office-docs").expect("preset").dpi, Some(300));
+        assert_eq!(
+            config
+                .preset("office-docs")
+                .expect("preset")
+                .source
+                .as_deref(),
+            Some("auto")
+        );
+        assert_eq!(config.preset("quick-photo").expect("preset").dpi, Some(600));
+        assert!(config.preset("missing").is_none());
+
+        let serialized = toml::to_string(&config).expect("serialize");
+        let parsed: Config = toml::from_str(&serialized).expect("reparse");
         assert_eq!(parsed, config);
     }
 

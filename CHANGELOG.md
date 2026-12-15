@@ -32,3 +32,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Passive mDNS discovery of eSCL scanners: the `discover` CLI command
   and a `Ctrl+D` picker in the TUI list AirScan (`_uscan`/`_uscans`/
   `_escl`) advertisers without contacting any device.
+- Scan presets in the config file (`[[presets]]`): `scan --preset <name>`
+  in the CLI (explicit arguments override, then preset, then defaults)
+  and `Ctrl+P` cycling in the TUI.
