@@ -78,7 +78,7 @@ O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o est
 - `capabilities --device <url>`: mostra as capacidades do scanner por fonte.
 - `status --device <url>`: mostra o estado atual do scanner.
 - `scan --device <url> --out <path>`: digitaliza páginas para um arquivo (vidro) ou arquivos numerados (ADF). Opções: `--source`, `--dpi`, `--format`, `--color` e `--page-size`.
-- `tui [--device <url>]`: abre a interface terminal interativa. A última URL de scanner conectado é salva em um arquivo de configuração TOML (`%APPDATA%\StepBrother\config.toml` no Windows, `~/.config/stepbrother/config.toml` no Linux) e reutilizada na próxima abertura.
+- `tui [--device <url>]`: abre a interface terminal interativa. A última URL de scanner conectado é salva em um arquivo de configuração TOML (`%APPDATA%\StepBrother\config.toml` no Windows, `~/.config/stepbrother/config.toml` no Linux) e reutilizada na próxima abertura. As páginas são capturadas em JPEG e mantidas numa pasta temporária; quando um lote termina, um popup oferece salvar em JPG (arquivo único, ou pasta com páginas numeradas para várias páginas), salvar como um único PDF multipágina, escanear outra página ou descartar. A pasta de saída padrão é `StepBrother` dentro da pasta Documentos.
 
 ## Estrutura do projeto
 

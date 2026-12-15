@@ -8,6 +8,7 @@ use stepbrother_escl::EsclClient;
 use tokio::io::AsyncWriteExt;
 
 mod config;
+mod pdf;
 mod tui;
 
 #[derive(Debug, Parser)]

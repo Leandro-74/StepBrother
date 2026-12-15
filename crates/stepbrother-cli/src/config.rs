@@ -63,6 +63,31 @@ fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Returns the default folder for finished scans:
+/// `StepBrother` inside the user's Documents folder.
+pub(crate) fn default_output_dir() -> PathBuf {
+    if cfg!(windows) {
+        let documents = env_non_empty("USERPROFILE")
+            .or_else(|| env_non_empty("HOME"))
+            .map(|home| PathBuf::from(home).join("Documents"))
+            .unwrap_or_else(|| PathBuf::from("Documents"));
+        documents.join("StepBrother")
+    } else if let Some(documents) = env_non_empty("XDG_DOCUMENTS_DIR") {
+        PathBuf::from(documents).join("StepBrother")
+    } else if let Some(home) = env_non_empty("HOME").or_else(|| env_non_empty("USERPROFILE")) {
+        let home = PathBuf::from(home);
+        let localized = home.join("Documentos");
+        let base = if localized.is_dir() {
+            localized
+        } else {
+            home.join("Documents")
+        };
+        base.join("StepBrother")
+    } else {
+        PathBuf::from("Documents").join("StepBrother")
+    }
+}
+
 fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -94,6 +119,15 @@ mod tests {
                 .expect("serialize")
                 .trim()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn default_output_dir_ends_with_stepbrother() {
+        let dir = default_output_dir();
+        assert_eq!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some("StepBrother")
         );
     }
 

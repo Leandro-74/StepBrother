@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Alignment, Constraint, Direction, Layout, Position},
+    layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -24,14 +24,16 @@ use stepbrother_escl::{Capabilities, EsclClient};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
-use crate::{FormatArg, config, content_type_extension, output_path};
+use crate::{
+    config, content_type_extension,
+    pdf::{PdfPage, assemble_pdf, jpeg_info},
+};
 
 const SOURCES: [ScanSource; 3] = [
     ScanSource::Platen,
     ScanSource::AdfSimplex,
     ScanSource::AdfDuplex,
 ];
-const FORMATS: [FormatArg; 2] = [FormatArg::Jpeg, FormatArg::Pdf];
 const COLOR_MODES: [ColorMode; 3] = [
     ColorMode::Color,
     ColorMode::Grayscale,
@@ -39,13 +41,18 @@ const COLOR_MODES: [ColorMode; 3] = [
 ];
 const PAGE_SIZES: [&str; 4] = ["a4", "a5", "letter", "legal"];
 const LOG_LINES: usize = 100;
+const POPUP_OPTIONS: [&str; 4] = [
+    "Save as JPG",
+    "Save as PDF",
+    "Scan another page",
+    "Discard pages",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Device,
     Source,
     Dpi,
-    Format,
     Color,
     PageSize,
     Out,
@@ -56,8 +63,7 @@ impl Focus {
         match self {
             Self::Device => Self::Source,
             Self::Source => Self::Dpi,
-            Self::Dpi => Self::Format,
-            Self::Format => Self::Color,
+            Self::Dpi => Self::Color,
             Self::Color => Self::PageSize,
             Self::PageSize => Self::Out,
             Self::Out => Self::Device,
@@ -69,8 +75,7 @@ impl Focus {
             Self::Device => Self::Out,
             Self::Source => Self::Device,
             Self::Dpi => Self::Source,
-            Self::Format => Self::Dpi,
-            Self::Color => Self::Format,
+            Self::Color => Self::Dpi,
             Self::PageSize => Self::Color,
             Self::Out => Self::PageSize,
         }
@@ -88,15 +93,24 @@ enum Action {
     StartScan,
     CancelScan,
     Quit,
+    SaveAsJpg,
+    SaveAsPdf,
+    ScanAnotherPage,
+    DiscardPages,
 }
 
 #[derive(Debug)]
 enum ScanEvent {
     Log(String),
-    PageSaved { path: PathBuf, bytes: u64 },
+    PageBuffered { path: PathBuf },
     Done { pages: u32 },
     Cancelled,
     Failed(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Popup {
+    selected: usize,
 }
 
 struct ScanJob {
@@ -104,8 +118,8 @@ struct ScanJob {
     capabilities: Capabilities,
     settings: ScanSettings,
     source: ScanSource,
-    format: FormatArg,
-    out: PathBuf,
+    temp_dir: PathBuf,
+    page_offset: u32,
 }
 
 struct App {
@@ -115,7 +129,6 @@ struct App {
     device_state: String,
     focus: Focus,
     source_idx: usize,
-    format_idx: usize,
     color_idx: usize,
     page_size_idx: usize,
     dpi_input: String,
@@ -123,6 +136,10 @@ struct App {
     log: Vec<String>,
     scan_rx: Option<mpsc::UnboundedReceiver<ScanEvent>>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    buffered_pages: Vec<PathBuf>,
+    session_temp: Option<PathBuf>,
+    capture_dpi: u32,
+    popup: Option<Popup>,
 }
 
 impl App {
@@ -134,14 +151,17 @@ impl App {
             device_state: "not connected".to_owned(),
             focus: Focus::Device,
             source_idx: 0,
-            format_idx: 0,
             color_idx: 0,
             page_size_idx: 0,
             dpi_input: "200".to_owned(),
-            out_input: "scan.jpg".to_owned(),
+            out_input: config::default_output_dir().display().to_string(),
             log: vec!["StepBrother TUI. Type a scanner URL and press Enter to connect.".to_owned()],
             scan_rx: None,
             cancel_flag: None,
+            buffered_pages: Vec::new(),
+            session_temp: None,
+            capture_dpi: 200,
+            popup: None,
         }
     }
 
@@ -161,9 +181,47 @@ impl App {
         self.focus.is_text()
     }
 
+    fn handle_popup_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let altgr = key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::ALT);
+        if key.modifiers.contains(KeyModifiers::CONTROL) && !altgr {
+            return match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('c') => Some(Action::Quit),
+                _ => None,
+            };
+        }
+
+        match key.code {
+            KeyCode::Esc => Some(Action::DiscardPages),
+            KeyCode::Up => {
+                if let Some(popup) = &mut self.popup {
+                    cycle(&mut popup.selected, POPUP_OPTIONS.len(), false);
+                }
+                None
+            }
+            KeyCode::Down => {
+                if let Some(popup) = &mut self.popup {
+                    cycle(&mut popup.selected, POPUP_OPTIONS.len(), true);
+                }
+                None
+            }
+            KeyCode::Enter => self.popup.map(|popup| match popup.selected {
+                0 => Action::SaveAsJpg,
+                1 => Action::SaveAsPdf,
+                2 => Action::ScanAnotherPage,
+                _ => Action::DiscardPages,
+            }),
+            _ => None,
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         if key.kind == KeyEventKind::Release {
             return None;
+        }
+
+        if self.popup.is_some() {
+            return self.handle_popup_key(key);
         }
 
         // AltGr sends CONTROL|ALT together on Windows Latin layouts.
@@ -259,7 +317,6 @@ impl App {
     fn cycle_focused(&mut self, forward: bool) {
         match self.focus {
             Focus::Source => cycle(&mut self.source_idx, SOURCES.len(), forward),
-            Focus::Format => cycle(&mut self.format_idx, FORMATS.len(), forward),
             Focus::Color => cycle(&mut self.color_idx, COLOR_MODES.len(), forward),
             Focus::PageSize => cycle(&mut self.page_size_idx, PAGE_SIZES.len(), forward),
             _ => {}
@@ -281,20 +338,17 @@ impl App {
             }
         };
 
-        let out = self.out_input.trim();
-        if out.is_empty() {
-            self.log("Output path must not be empty.");
-            return None;
-        }
+        self.capture_dpi = dpi;
 
         let source = SOURCES[self.source_idx];
-        let format = FORMATS[self.format_idx];
+        // Pages are always captured as JPEG; the user picks the final
+        // format (JPG files or an assembled PDF) when the scan finishes.
         let settings = ScanSettings {
             source,
             resolution_dpi: dpi,
             color_mode: COLOR_MODES[self.color_idx],
             page_size: PAGE_SIZES[self.page_size_idx].to_owned(),
-            output_format: format.as_str().to_owned(),
+            output_format: "jpeg".to_owned(),
         };
 
         Some(ScanJob {
@@ -302,8 +356,8 @@ impl App {
             capabilities,
             settings,
             source,
-            format,
-            out: PathBuf::from(out),
+            temp_dir: PathBuf::new(),
+            page_offset: 0,
         })
     }
 
@@ -312,21 +366,164 @@ impl App {
             self.log("A scan is already running.");
             return;
         }
-        let Some(job) = self.build_scan_job() else {
+        let Some(mut job) = self.build_scan_job() else {
             return;
         };
+
+        let temp_dir = match &self.session_temp {
+            Some(dir) => dir.clone(),
+            None => {
+                let dir = scan_temp_dir();
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    self.log(format!(
+                        "Failed to create the temporary scan folder: {error}"
+                    ));
+                    return;
+                }
+                self.session_temp = Some(dir.clone());
+                dir
+            }
+        };
+        job.temp_dir = temp_dir;
+        job.page_offset = self.buffered_pages.len() as u32 + 1;
 
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.log(format!(
-            "Starting scan: {} at {} dpi ({}).",
+            "Starting scan: {} at {} dpi (capturing JPEG).",
             source_label(job.source),
             job.settings.resolution_dpi,
-            job.format.as_str()
         ));
         self.scan_rx = Some(rx);
         self.cancel_flag = Some(Arc::clone(&cancel));
         tokio::spawn(run_scan(job, cancel, tx));
+    }
+
+    fn output_dir(&self) -> Option<PathBuf> {
+        let out = self.out_input.trim();
+        if out.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(out))
+        }
+    }
+
+    fn discard_buffered_pages(&mut self) {
+        if let Some(dir) = self.session_temp.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        self.buffered_pages.clear();
+        self.popup = None;
+    }
+
+    fn scan_another_page(&mut self) {
+        self.popup = None;
+        self.log(format!(
+            "Keeping {} page(s); scanning another page.",
+            self.buffered_pages.len()
+        ));
+        self.start_scan();
+    }
+
+    fn finalize_jpg(&mut self) {
+        let Some(dir) = self.output_dir() else {
+            self.log("Output folder is empty.");
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.log(format!("Failed to create {}: {error}", dir.display()));
+            return;
+        }
+
+        let destination = if self.buffered_pages.len() == 1 {
+            let only = &self.buffered_pages[0];
+            let dest = unused_file_path(&dir, "scan", &page_extension(only));
+            match std::fs::copy(only, &dest) {
+                Ok(_) => dest,
+                Err(error) => {
+                    self.log(format!("Failed to save {}: {error}", dest.display()));
+                    return;
+                }
+            }
+        } else {
+            let folder = unused_dir_path(&dir, "scan");
+            if let Err(error) = std::fs::create_dir_all(&folder) {
+                self.log(format!("Failed to create {}: {error}", folder.display()));
+                return;
+            }
+            for (index, page) in self.buffered_pages.iter().enumerate() {
+                let dest = folder.join(format!("page-{}.{}", index + 1, page_extension(page)));
+                if let Err(error) = std::fs::copy(page, &dest) {
+                    self.log(format!("Failed to save {}: {error}", dest.display()));
+                    return;
+                }
+            }
+            folder
+        };
+
+        self.log(format!(
+            "Saved {} page(s) to {}",
+            self.buffered_pages.len(),
+            destination.display()
+        ));
+        self.discard_buffered_pages();
+    }
+
+    fn finalize_pdf(&mut self) {
+        let Some(dir) = self.output_dir() else {
+            self.log("Output folder is empty.");
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.log(format!("Failed to create {}: {error}", dir.display()));
+            return;
+        }
+
+        let dest = unused_file_path(&dir, "scan", "pdf");
+        let write_result = (|| -> Result<()> {
+            if self.buffered_pages.len() == 1 {
+                let bytes = std::fs::read(&self.buffered_pages[0])?;
+                if bytes.starts_with(b"%PDF") {
+                    std::fs::write(&dest, bytes)?;
+                    return Ok(());
+                }
+            }
+            let mut pages = Vec::with_capacity(self.buffered_pages.len());
+            let mut buffers = Vec::with_capacity(self.buffered_pages.len());
+            for path in &self.buffered_pages {
+                let bytes = std::fs::read(path)?;
+                let info = jpeg_info(&bytes)
+                    .with_context(|| format!("{} is not a JPEG page", path.display()))?;
+                buffers.push(bytes);
+                pages.push((buffers.len() - 1, info));
+            }
+            let pdf_pages: Vec<PdfPage<'_>> = pages
+                .iter()
+                .map(|&(index, info)| PdfPage {
+                    jpeg: &buffers[index],
+                    width: info.width,
+                    height: info.height,
+                    components: info.components,
+                })
+                .collect();
+            let document = assemble_pdf(&pdf_pages, self.capture_dpi)?;
+            std::fs::write(&dest, document)?;
+            Ok(())
+        })();
+
+        match write_result {
+            Ok(()) => {
+                self.log(format!(
+                    "Saved {} page(s) to {}",
+                    self.buffered_pages.len(),
+                    dest.display()
+                ));
+                self.discard_buffered_pages();
+            }
+            Err(error) => {
+                self.log(format!("Failed to assemble PDF: {error:#}"));
+            }
+        }
     }
 
     fn request_cancel(&mut self) {
@@ -339,6 +536,44 @@ impl App {
     fn finish_scan(&mut self) {
         self.scan_rx = None;
         self.cancel_flag = None;
+    }
+}
+
+fn scan_temp_dir() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("stepbrother-tui-{}-{nanos}", std::process::id()))
+}
+
+fn page_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "jpg".to_owned())
+}
+
+fn unused_file_path(dir: &Path, stem: &str, extension: &str) -> PathBuf {
+    let mut n = 1_u32;
+    loop {
+        let candidate = dir.join(format!("{stem}-{n}.{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn unused_dir_path(dir: &Path, stem: &str) -> PathBuf {
+    let mut n = 1_u32;
+    loop {
+        let candidate = dir.join(format!("{stem}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
     }
 }
 
@@ -423,12 +658,20 @@ async fn event_loop(
                     app.request_cancel();
                     continue;
                 }
+                app.discard_buffered_pages();
                 break;
             }
             Some(Action::Connect) => connect(app).await,
             Some(Action::RefreshStatus) => refresh_status(app).await,
             Some(Action::StartScan) => app.start_scan(),
             Some(Action::CancelScan) => app.request_cancel(),
+            Some(Action::SaveAsJpg) => app.finalize_jpg(),
+            Some(Action::SaveAsPdf) => app.finalize_pdf(),
+            Some(Action::ScanAnotherPage) => app.scan_another_page(),
+            Some(Action::DiscardPages) => {
+                app.discard_buffered_pages();
+                app.log("Pages discarded.");
+            }
             None => {}
         }
 
@@ -499,11 +742,19 @@ fn drain_scan_events(app: &mut App) {
     loop {
         match rx.try_recv() {
             Ok(ScanEvent::Log(message)) => app.log(message),
-            Ok(ScanEvent::PageSaved { path, bytes }) => {
-                app.log(format!("Saved {} ({bytes} bytes)", path.display()));
+            Ok(ScanEvent::PageBuffered { path }) => {
+                app.buffered_pages.push(path);
+                app.log(format!(
+                    "Captured page {} ({} buffered).",
+                    app.buffered_pages.len(),
+                    app.buffered_pages.len()
+                ));
             }
             Ok(ScanEvent::Done { pages }) => {
-                app.log(format!("Scan complete: {pages} page(s)."));
+                app.log(format!("Batch finished: {pages} new page(s)."));
+                if app.buffered_pages.is_empty() {
+                    app.log("The scanner returned no pages.");
+                }
                 finished = true;
                 break;
             }
@@ -528,6 +779,9 @@ fn drain_scan_events(app: &mut App) {
         app.scan_rx = Some(rx);
     } else {
         app.finish_scan();
+        if !app.buffered_pages.is_empty() {
+            app.popup = Some(Popup { selected: 0 });
+        }
     }
 }
 
@@ -536,9 +790,9 @@ async fn run_scan(job: ScanJob, cancel: Arc<AtomicBool>, events: mpsc::Unbounded
         client,
         capabilities,
         settings,
-        source,
-        format,
-        out,
+        source: _,
+        temp_dir,
+        page_offset,
     } = job;
 
     let job_url = match client
@@ -567,21 +821,20 @@ async fn run_scan(job: ScanJob, cancel: Arc<AtomicBool>, events: mpsc::Unbounded
             Ok(Some(mut document)) => {
                 let extension = match content_type_extension(&document.content_type) {
                     Some(extension) => {
-                        if extension != format.extension() {
+                        if extension != "jpg" {
                             let _ = events.send(ScanEvent::Log(format!(
-                                "Warning: scanner returned {} instead of {}; saving with .{extension} extension",
+                                "Warning: scanner returned {} instead of jpeg; buffering with .{extension} extension",
                                 document.content_type,
-                                format.as_str()
                             )));
                         }
                         extension
                     }
-                    None => format.extension(),
+                    None => "jpg",
                 };
-                let path = output_path(&out, page, source, extension);
-                match save_page(&mut document, &path, source, page, &cancel).await {
-                    Ok(bytes) => {
-                        let _ = events.send(ScanEvent::PageSaved { path, bytes });
+                let path = temp_dir.join(format!("page-{}.{extension}", page_offset + page - 1));
+                match save_page(&mut document, &path, &cancel).await {
+                    Ok(_bytes) => {
+                        let _ = events.send(ScanEvent::PageBuffered { path });
                         page += 1;
                     }
                     Err(error) => {
@@ -613,26 +866,14 @@ async fn run_scan(job: ScanJob, cancel: Arc<AtomicBool>, events: mpsc::Unbounded
         )));
     }
 
-    if page == 1 {
-        let _ = events.send(ScanEvent::Failed(
-            "the scanner returned no pages".to_owned(),
-        ));
-    } else {
-        let _ = events.send(ScanEvent::Done { pages: page - 1 });
-    }
+    let _ = events.send(ScanEvent::Done { pages: page - 1 });
 }
 
 async fn save_page(
     document: &mut stepbrother_core::DocumentStream,
     path: &Path,
-    source: ScanSource,
-    page: u32,
     cancel: &Arc<AtomicBool>,
 ) -> Result<u64> {
-    if source == ScanSource::Platen && page > 1 {
-        bail!("the scanner returned more than one platen page");
-    }
-
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent)
@@ -729,18 +970,16 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         });
     }
 
-    let rows: [(&str, String); 6] = [
+    let rows: [(&str, String); 5] = [
         ("Source", source_label(SOURCES[app.source_idx]).to_owned()),
         ("DPI", app.dpi_input.clone()),
-        ("Format", FORMATS[app.format_idx].as_str().to_owned()),
         ("Color", color_label(COLOR_MODES[app.color_idx]).to_owned()),
         ("Page size", PAGE_SIZES[app.page_size_idx].to_owned()),
-        ("Output", app.out_input.clone()),
+        ("Output folder", app.out_input.clone()),
     ];
     let focuses = [
         Focus::Source,
         Focus::Dpi,
-        Focus::Format,
         Focus::Color,
         Focus::PageSize,
         Focus::Out,
@@ -816,6 +1055,63 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     .alignment(Alignment::Center)
     .block(Block::default().borders(Borders::ALL));
     frame.render_widget(footer, chunks[3]);
+
+    if let Some(popup) = &app.popup {
+        draw_popup(frame, app, *popup);
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+fn draw_popup(frame: &mut ratatui::Frame, app: &App, popup: Popup) {
+    let area = centered_rect(56, 42, frame.area());
+    frame.render_widget(ratatui::widgets::Clear, area);
+
+    let mut lines = vec![Line::from(format!(
+        "{} page(s) captured.",
+        app.buffered_pages.len()
+    ))];
+    for (index, option) in POPUP_OPTIONS.iter().enumerate() {
+        let marker = if index == popup.selected { "> " } else { "  " };
+        let text = format!("{marker}{option}");
+        if index == popup.selected {
+            lines.push(Line::from(Span::styled(
+                text,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            lines.push(Line::from(text));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("Up/Down + Enter to choose. Esc discards."));
+
+    let title = format!("Scan finished - {} page(s)", app.buffered_pages.len());
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel(&title, true))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn capabilities_lines(app: &App) -> Vec<Line<'static>> {
@@ -876,7 +1172,7 @@ mod tests {
     #[test]
     fn focus_cycles_through_all_fields() {
         let mut focus = Focus::Device;
-        for _ in 0..7 {
+        for _ in 0..6 {
             focus = focus.next();
         }
         assert_eq!(focus, Focus::Device);
@@ -953,12 +1249,93 @@ mod tests {
 
         tx.send(ScanEvent::Log("page one".to_owned()))
             .expect("send log");
+        tx.send(ScanEvent::PageBuffered {
+            path: PathBuf::from("page-1.jpg"),
+        })
+        .expect("send page");
         tx.send(ScanEvent::Done { pages: 1 }).expect("send done");
         drain_scan_events(&mut app);
 
         assert!(!app.busy());
         assert!(app.log.iter().any(|line| line.contains("page one")));
-        assert!(app.log.iter().any(|line| line.contains("Scan complete")));
+        assert!(app.log.iter().any(|line| line.contains("Batch finished")));
+        assert_eq!(app.buffered_pages.len(), 1);
+        assert!(app.popup.is_some());
+    }
+
+    #[test]
+    fn popup_selection_cycles_and_enter_chooses() {
+        let mut app = App::new(String::new());
+        app.popup = Some(Popup { selected: 0 });
+
+        assert!(app.handle_key(key(KeyCode::Down)).is_none());
+        assert_eq!(app.popup.expect("popup").selected, 1);
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Some(Action::SaveAsPdf));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc)),
+            Some(Action::DiscardPages)
+        );
+    }
+
+    fn test_jpeg() -> Vec<u8> {
+        vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 8, 0x00, 0xC8, 0x00, 0x64, 3,
+        ]
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stepbrother-tui-finalize-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        dir
+    }
+
+    #[test]
+    fn finalize_jpg_single_page_uses_numbered_name() {
+        let dir = test_dir("jpg");
+        let page = dir.join("page-1.jpg");
+        std::fs::write(&page, test_jpeg()).expect("page");
+
+        let mut app = App::new(String::new());
+        app.out_input = dir.display().to_string();
+        app.buffered_pages = vec![page];
+        app.popup = Some(Popup { selected: 0 });
+        app.finalize_jpg();
+
+        let saved = dir.join("scan-1.jpg");
+        assert_eq!(std::fs::read(&saved).expect("saved"), test_jpeg());
+        assert!(app.buffered_pages.is_empty());
+        assert!(app.popup.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_pdf_muxes_pages_in_order() {
+        let dir = test_dir("pdf");
+        let mut pages = Vec::new();
+        for n in 1..=2 {
+            let page = dir.join(format!("page-{n}.jpg"));
+            std::fs::write(&page, test_jpeg()).expect("page");
+            pages.push(page);
+        }
+
+        let mut app = App::new(String::new());
+        app.out_input = dir.display().to_string();
+        app.buffered_pages = pages;
+        app.popup = Some(Popup { selected: 1 });
+        app.capture_dpi = 200;
+        app.finalize_pdf();
+
+        let saved = std::fs::read(dir.join("scan-1.pdf")).expect("pdf");
+        let text = String::from_utf8_lossy(&saved);
+        assert!(text.starts_with("%PDF-1.4"));
+        assert!(text.contains("/Count 2"));
+        assert!(app.buffered_pages.is_empty());
+        assert!(app.popup.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const MOCK_CAPABILITIES_XML: &str = r#"<scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
@@ -1039,10 +1416,7 @@ mod tests {
             axum::serve(listener, app).await.expect("serve mock");
         });
 
-        let out = std::env::temp_dir().join(format!(
-            "stepbrother-tui-test-{}/scan.jpg",
-            std::process::id()
-        ));
+        let out = std::env::temp_dir().join(format!("stepbrother-tui-test-{}", std::process::id()));
         let client = EsclClient::new(&format!("http://{address}")).expect("client");
         let capabilities = Capabilities::parse(MOCK_CAPABILITIES_XML).expect("capabilities");
         let settings = ScanSettings {
@@ -1057,16 +1431,18 @@ mod tests {
             capabilities,
             settings,
             source: ScanSource::Platen,
-            format: FormatArg::Jpeg,
-            out: out.clone(),
+            temp_dir: out.clone(),
+            page_offset: 1,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         tokio::spawn(run_scan(job, Arc::new(AtomicBool::new(false)), tx));
 
         let mut done = false;
+        let mut buffered_path = None;
         while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
             match event {
+                ScanEvent::PageBuffered { path } => buffered_path = Some(path),
                 ScanEvent::Done { pages } => {
                     assert_eq!(pages, 1);
                     done = true;
@@ -1079,8 +1455,10 @@ mod tests {
         }
         assert!(done, "scan did not complete");
 
-        let saved = tokio::fs::read(&out).await.expect("saved page");
+        let saved = tokio::fs::read(buffered_path.expect("buffered page"))
+            .await
+            .expect("saved page");
         assert_eq!(saved, vec![0xFF, 0xD8, 0xFF, 0xD9]);
-        let _ = tokio::fs::remove_dir_all(out.parent().expect("test dir")).await;
+        let _ = tokio::fs::remove_dir_all(&out).await;
     }
 }
