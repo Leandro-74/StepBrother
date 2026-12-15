@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="StepBrother logo" width="120"></p>
+
 <h1 align="center">StepBrother</h1>
 
 <p align="center">
