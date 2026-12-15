@@ -166,7 +166,11 @@ impl App {
             return None;
         }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        // AltGr sends CONTROL|ALT together on Windows Latin layouts.
+        // Treat that combination as text input, not as a shortcut.
+        let altgr = key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::ALT);
+        if key.modifiers.contains(KeyModifiers::CONTROL) && !altgr {
             return match key.code {
                 KeyCode::Char('s') | KeyCode::Char('S') => Some(Action::StartScan),
                 KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RefreshStatus),
@@ -217,8 +221,8 @@ impl App {
             }
             KeyCode::Char(ch) => {
                 if self.is_text_focus()
-                    && !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && (!key.modifiers.contains(KeyModifiers::CONTROL) || altgr)
+                    && (!key.modifiers.contains(KeyModifiers::ALT) || altgr)
                 {
                     self.push_char(ch);
                 }
@@ -891,6 +895,24 @@ mod tests {
         assert_eq!(app.dpi_input, "20");
         app.handle_key(key(KeyCode::Char('0')));
         assert_eq!(app.dpi_input, "200");
+    }
+
+    #[test]
+    fn altgr_characters_are_text_input() {
+        let mut event = key(KeyCode::Char('/'));
+        event.modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        let mut app = App::new("http:".to_owned());
+        assert!(app.handle_key(event).is_none());
+        assert_eq!(app.device_input, "http:/");
+
+        let mut accented = key(KeyCode::Char('ç'));
+        accented.modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        app.handle_key(accented);
+        assert_eq!(app.device_input, "http:/ç");
+
+        let shortcut = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(app.handle_key(shortcut), Some(Action::StartScan));
     }
 
     #[test]
