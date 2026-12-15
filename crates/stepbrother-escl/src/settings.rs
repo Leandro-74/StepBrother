@@ -26,6 +26,13 @@ pub fn scan_settings_xml(capabilities: &Capabilities, settings: &ScanSettings) -
         )));
     }
 
+    if !source.supports_color_mode(settings.color_mode) {
+        return Err(ScannerError::UnsupportedCapability(format!(
+            "color mode {:?} is not supported for {:?}",
+            settings.color_mode, settings.source
+        )));
+    }
+
     let (width, height) =
         page_dimensions(&settings.page_size, source.max_width, source.max_height)?;
     let input_source = match settings.source {
@@ -250,6 +257,17 @@ mod tests {
     fn rejects_unsupported_resolution() {
         let error = scan_settings_xml(&capabilities(), &settings(ScanSource::Platen, 600, "jpeg"))
             .expect_err("600 dpi is not supported");
+
+        assert!(matches!(error, ScannerError::UnsupportedCapability(_)));
+    }
+
+    #[test]
+    fn rejects_unsupported_color_mode() {
+        let mut settings = settings(ScanSource::AdfSimplex, 300, "pdf");
+        settings.color_mode = ColorMode::BlackAndWhite;
+
+        let error = scan_settings_xml(&capabilities(), &settings)
+            .expect_err("black-and-white is not supported by the ADF source");
 
         assert!(matches!(error, ScannerError::UnsupportedCapability(_)));
     }

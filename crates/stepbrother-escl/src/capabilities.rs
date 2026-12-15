@@ -142,6 +142,11 @@ impl SourceCapabilities {
     pub fn supports_format(&self, format: &str) -> bool {
         self.formats.iter().any(|item| item == format)
     }
+
+    /// Returns whether the source supports the color mode.
+    pub fn supports_color_mode(&self, color_mode: ColorMode) -> bool {
+        self.color_modes.contains(&color_mode)
+    }
 }
 
 fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
