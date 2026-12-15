@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/stepbrother-core",
     "crates/stepbrother-escl",
+    "crates/stepbrother-api",
     "crates/stepbrother-cli",
 ]
 
@@ -27,12 +28,16 @@ futures-core = "0.3"
 futures-util = "0.3"
 mdns-sd = "0.11"
 ratatui = "0.29"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stepbrother-api = { path = "crates/stepbrother-api" }
 stepbrother-core = { path = "crates/stepbrother-core" }
 stepbrother-escl = { path = "crates/stepbrother-escl" }
 thiserror = "2.0"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
 url = "2"

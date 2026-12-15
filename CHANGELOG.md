@@ -35,3 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scan presets in the config file (`[[presets]]`): `scan --preset <name>`
   in the CLI (explicit arguments override, then preset, then defaults)
   and `Ctrl+P` cycling in the TUI.
+- Local HTTP API (`serve` subcommand, new `stepbrother-api` crate):
+  health, passive discovery, device capabilities/status, asynchronous
+  scan jobs with page and assembled-PDF downloads, job cancellation
+  and an SSE event stream. Loopback-only by default, optional bearer
+  token, loopback `Host` validation.

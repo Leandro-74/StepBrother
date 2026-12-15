@@ -80,7 +80,27 @@ O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o est
 - `capabilities --device <url>`: mostra as capacidades do scanner por fonte.
 - `status --device <url>`: mostra o estado atual do scanner.
 - `scan --device <url> --out <path>`: digitaliza páginas para um arquivo (vidro) ou arquivos numerados (ADF). Opções: `--source` (`platen`, `adf`, `adf-duplex` ou `auto`, que usa o ADF quando há papel carregado e o vidro caso contrário), `--dpi`, `--format`, `--color` e `--page-size`. Adicione `--preset <nome>` para preencher as opções não especificadas a partir do arquivo de configuração; argumentos explícitos têm precedência sobre o preset, que tem precedência sobre os padrões internos.
+- `serve [--host <addr>] [--port <port>] [--token <token>]`: inicia a API HTTP local (loopback por padrão).
 - `tui [--device <url>]`: abre a interface terminal interativa. A última URL de scanner conectado é salva em um arquivo de configuração TOML (`%APPDATA%\StepBrother\config.toml` no Windows, `~/.config/stepbrother/config.toml` no Linux) e reutilizada na próxima abertura. As páginas são capturadas em JPEG e mantidas numa pasta temporária; quando um lote termina, um popup oferece salvar em JPG (arquivo único, ou pasta com páginas numeradas para várias páginas), salvar como um único PDF multipágina, escanear outra página ou descartar. A pasta de saída padrão é `StepBrother` dentro da pasta Documentos. A fonte de digitalização padrão é `auto` (ADF quando há papel carregado, vidro caso contrário) e pode ser alterada no formulário de configurações. Pressione `Ctrl+D` na TUI para navegar pelos scanners descobertos e preencher o campo de equipamento; a descoberta é passiva e não se conecta a nada. Pressione `Ctrl+P` para ciclar os presets do arquivo de configuração no formulário.
+
+### API HTTP local
+
+Execute `cargo run -p stepbrother-cli -- serve` para iniciar a API em `http://127.0.0.1:7878`. Ela escuta somente em loopback por padrão. Um `--host` não-loopback exige `--token`; os clientes então enviam `Authorization: Bearer <token>` em todas as rotas, exceto `/v1/health`.
+
+Principais endpoints:
+
+- `GET /v1/health`
+- `GET /v1/discover?timeout_secs=5`
+- `GET /v1/devices/capabilities?device=<url>`
+- `GET /v1/devices/status?device=<url>`
+- `POST /v1/scans` com JSON `{device, source, resolution_dpi, color_mode, page_size, output_format}` retorna `202` com um id de job.
+- `GET /v1/jobs` e `GET /v1/jobs/{id}` reportam estado e páginas do job.
+- `POST /v1/jobs/{id}/cancel` cancela um job em execução.
+- `GET /v1/jobs/{id}/pages/{page}` baixa uma página digitalizada.
+- `GET /v1/jobs/{id}/document.pdf` baixa todas as páginas como um único PDF.
+- `GET /v1/events` transmite eventos de jobs via SSE.
+
+Os jobs executam em segundo plano. As páginas ficam numa pasta temporária até o servidor parar.
 
 ### Presets
 

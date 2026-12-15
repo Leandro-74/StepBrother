@@ -2,14 +2,14 @@ use anyhow::{Result, bail};
 
 /// Dimensions and component count parsed from a JPEG frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct JpegInfo {
+pub struct JpegInfo {
     pub width: u32,
     pub height: u32,
     pub components: u8,
 }
 
 /// Parses the first `SOF` segment of a JPEG image.
-pub(crate) fn jpeg_info(bytes: &[u8]) -> Result<JpegInfo> {
+pub fn jpeg_info(bytes: &[u8]) -> Result<JpegInfo> {
     if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         bail!("not a JPEG image");
     }
@@ -64,7 +64,7 @@ fn is_sof(marker: u8) -> bool {
 }
 
 /// One JPEG page to embed in the assembled document.
-pub(crate) struct PdfPage<'a> {
+pub struct PdfPage<'a> {
     pub jpeg: &'a [u8],
     pub width: u32,
     pub height: u32,
@@ -74,7 +74,7 @@ pub(crate) struct PdfPage<'a> {
 /// Assembles a PDF with one page per JPEG, in order.
 ///
 /// Page sizes are width/height in points (1/72 inch) at the given DPI.
-pub(crate) fn assemble_pdf(pages: &[PdfPage<'_>], dpi: u32) -> Result<Vec<u8>> {
+pub fn assemble_pdf(pages: &[PdfPage<'_>], dpi: u32) -> Result<Vec<u8>> {
     if pages.is_empty() {
         bail!("cannot assemble a PDF without pages");
     }

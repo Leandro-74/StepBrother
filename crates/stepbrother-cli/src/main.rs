@@ -9,7 +9,6 @@ use stepbrother_escl::{AdfState, EsclClient};
 use tokio::io::AsyncWriteExt;
 
 mod config;
-mod pdf;
 mod tui;
 
 #[derive(Debug, Parser)]
@@ -86,6 +85,22 @@ enum Command {
         /// Can also come from the preset (`output_dir`).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+
+    /// Start the local HTTP API server.
+    Serve {
+        /// Bind address. Defaults to loopback only.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Port to listen on.
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+
+        /// Bearer token required on all routes except health.
+        /// Required when binding to a non-loopback address.
+        #[arg(long)]
+        token: Option<String>,
     },
 
     /// Open the interactive terminal UI.
@@ -392,6 +407,9 @@ async fn main() -> Result<()> {
         }
         Some(Command::Tui { device }) => {
             tui::run(device).await?;
+        }
+        Some(Command::Serve { host, port, token }) => {
+            stepbrother_api::serve(&host, port, token).await?;
         }
         None => {
             println!("stepbrother {} - use --help", env!("CARGO_PKG_VERSION"));

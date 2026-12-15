@@ -662,6 +662,8 @@ GET    /v1/presets
 POST   /v1/presets
 ```
 
+Status: an MVP subset is implemented in the `stepbrother-api` crate (`serve` subcommand): `GET /v1/health`, `GET /v1/discover`, `GET /v1/devices/capabilities`, `GET /v1/devices/status`, `POST /v1/scans`, `GET /v1/jobs`, `GET /v1/jobs/{id}`, `POST /v1/jobs/{id}/cancel`, `GET /v1/jobs/{id}/pages/{page}`, `GET /v1/jobs/{id}/document.pdf` and `GET /v1/events` (SSE). Devices are addressed by URL per request (no registry yet). The server binds to loopback by default, optionally requires a bearer token, and validates the `Host` header on loopback binds. Device registry and TLS trust (TOFU), HTTPS serving, document CRUD, thumbnails and published OpenAPI remain planned.
+
 ### 8.2 Job creation example
 
 ```http

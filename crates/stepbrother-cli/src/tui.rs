@@ -24,10 +24,8 @@ use stepbrother_escl::{AdfState, Capabilities, DiscoveredScanner, EsclClient, di
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{
-    auto_source, config, content_type_extension,
-    pdf::{PdfPage, assemble_pdf, jpeg_info},
-};
+use crate::{auto_source, config, content_type_extension};
+use stepbrother_api::pdf::{PdfPage, assemble_pdf, jpeg_info};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceChoice {

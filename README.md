@@ -80,7 +80,27 @@ The command prints the available subcommands. `doctor` prints the version, devel
 - `capabilities --device <url>`: prints scanner capabilities per source.
 - `status --device <url>`: prints the current scanner state.
 - `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source` (`platen`, `adf`, `adf-duplex` or `auto`, which uses the ADF when paper is loaded and the platen otherwise), `--dpi`, `--format`, `--color` and `--page-size`. Add `--preset <name>` to fill the unspecified options from the config file; explicit arguments take precedence over the preset, which takes precedence over the built-in defaults.
+- `serve [--host <addr>] [--port <port>] [--token <token>]`: starts the local HTTP API (loopback by default).
 - `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start. Scanned pages are captured as JPEG and kept in a temporary folder; when a batch finishes, a popup offers to save as JPG (single file, or a numbered-pages folder for multiple pages), save as a single multipage PDF, scan another page, or discard. The default output folder is `StepBrother` inside the Documents folder. The scan source defaults to `auto` (ADF when paper is loaded, platen otherwise) and can be changed in the settings form. Press `Ctrl+D` in the TUI to browse discovered scanners and fill the device field; discovery is passive and connects to nothing. Press `Ctrl+P` to cycle the presets from the config file into the form.
+
+### Local HTTP API
+
+Run `cargo run -p stepbrother-cli -- serve` to start the API on `http://127.0.0.1:7878`. It listens on loopback only by default. A non-loopback `--host` requires `--token`; clients then send `Authorization: Bearer <token>` on every route except `/v1/health`.
+
+Main endpoints:
+
+- `GET /v1/health`
+- `GET /v1/discover?timeout_secs=5`
+- `GET /v1/devices/capabilities?device=<url>`
+- `GET /v1/devices/status?device=<url>`
+- `POST /v1/scans` with JSON `{device, source, resolution_dpi, color_mode, page_size, output_format}` returns `202` with a job id.
+- `GET /v1/jobs` and `GET /v1/jobs/{id}` report job state and pages.
+- `POST /v1/jobs/{id}/cancel` cancels a running job.
+- `GET /v1/jobs/{id}/pages/{page}` downloads one scanned page.
+- `GET /v1/jobs/{id}/document.pdf` downloads all pages as one PDF.
+- `GET /v1/events` streams job events as SSE.
+
+Jobs run in the background. Scanned pages are kept in a temporary folder until the server stops.
 
 ### Presets
 
