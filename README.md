@@ -18,16 +18,16 @@ The project starts with eSCL/AirScan because it is the most common open protocol
 
 ## Features
 
-- Discover eSCL/AirScan scanners on the local network.
+- Discover eSCL/AirScan scanners on the local network. (planned)
 - Inspect device capabilities before starting a job.
 - Stream pages from the scanner to disk or API clients.
 - Scan from flatbed, ADF simplex and ADF duplex sources.
-- Assemble multipage documents from scanned pages.
-- Expose a versioned local HTTP API with OpenAPI documentation.
-- Run from a CLI or a desktop GUI.
+- Assemble multipage documents from scanned pages. (planned)
+- Expose a versioned local HTTP API with OpenAPI documentation. (planned)
+- Run from a CLI or a desktop GUI. (desktop GUI planned)
 - Work offline with no cloud account and no telemetry.
 
-The current milestone provides the workspace skeleton and the CLI entry point. The eSCL proof of concept is the next step.
+The current milestone (M0) includes the workspace skeleton, the core domain model, the eSCL/AirScan adapter, and the `doctor`, `capabilities`, `status` and `scan` CLI commands. Network discovery, the local HTTP API and the desktop GUI are planned for later milestones.
 
 ## Requirements
 
@@ -59,19 +59,25 @@ cargo build --workspace
 cargo run -p stepbrother-cli -- --help
 ```
 
-The command prints the available subcommands. At this stage, `doctor` prints the build stage and the version.
+The command prints the available subcommands. `doctor` prints the version, development stage, operating system and architecture. The `capabilities`, `status` and `scan` commands talk to an eSCL scanner over the network.
 
 ### First run
 
 1. Build the workspace with `cargo build --workspace`.
 2. Run `cargo run -p stepbrother-cli -- doctor`.
 3. Review the printed version and development stage.
+4. Inspect a scanner: `cargo run -p stepbrother-cli -- capabilities --device http://192.0.2.50`.
+5. Check scanner status: `cargo run -p stepbrother-cli -- status --device http://192.0.2.50`.
+6. Scan one platen page: `cargo run -p stepbrother-cli -- scan --device http://192.0.2.50 --out scan.jpg`. The defaults are platen source, 200 dpi, JPEG, color mode and A4 page size.
 
 ### Options
 
 - `--help`: shows the available commands.
 - `--version`: prints the StepBrother version.
 - `doctor`: prints local environment and build diagnostics.
+- `capabilities --device <url>`: prints scanner capabilities per source.
+- `status --device <url>`: prints the current scanner state.
+- `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source`, `--dpi`, `--format`, `--color` and `--page-size`.
 
 ## Project structure
 
@@ -79,7 +85,7 @@ The command prints the available subcommands. At this stage, `doctor` prints the
 StepBrother/
 ├── crates/
 │   ├── stepbrother-core/   # domain model and error taxonomy
-│   ├── stepbrother-escl/   # eSCL/AirScan adapter scaffold
+│   ├── stepbrother-escl/   # eSCL/AirScan protocol adapter
 │   └── stepbrother-cli/    # command-line interface
 ├── docs/
 │   └── architecture-v1.2.md
@@ -91,7 +97,7 @@ StepBrother/
 
 `stepbrother-core` defines the domain model and the error taxonomy. It does not depend on HTTP, a GUI or a CLI. Protocol adapters depend on the core, and each adapter implements one network protocol.
 
-`stepbrother-escl` is the first adapter. It will expose scanner capabilities, create scan jobs, stream pages and handle cancellation. The local HTTP API and the desktop GUI will use the same core primitives.
+`stepbrother-escl` is the first adapter. It exposes scanner capabilities, creates scan jobs, streams pages and handles cancellation. The local HTTP API and the desktop GUI will use the same core primitives.
 
 ## Troubleshooting
 
@@ -108,7 +114,7 @@ Before sending a change, run:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --all-targets
 ```
 
 ## License

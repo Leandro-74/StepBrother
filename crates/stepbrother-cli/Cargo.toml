@@ -16,4 +16,9 @@ name = "stepbrother"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+stepbrother-core.workspace = true
+stepbrother-escl.workspace = true
+tokio.workspace = true

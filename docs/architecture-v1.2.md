@@ -296,6 +296,8 @@ stepbrother serve
 stepbrother doctor
 ```
 
+Status: `doctor`, `capabilities`, `status` and `scan` are implemented (with `--device <url>`); the remaining commands are planned.
+
 The CLI must be useful both for manual use and for scripts and automations, with support for JSON output (`--json`).
 
 ### 5.10 Local HTTP API
@@ -890,6 +892,8 @@ If a network device does not offer a standard protocol:
 * Scan one page via streaming and save it as PDF/JPEG.
 
 **Exit criterion:** one real page scanned via streaming from the command line.
+
+**Status:** the workspace, the capabilities query and the streaming scan from the CLI are implemented; mDNS discovery and HTTPS/TOFU remain planned.
 
 ### M1 — Core and CLI
 

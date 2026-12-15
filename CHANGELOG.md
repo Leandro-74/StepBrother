@@ -13,3 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stepbrother-cli`.
 - Architecture proposal v1.2 under `docs/`.
 - CI for formatting, Clippy, tests and dependency audit.
+- eSCL capabilities and status XML parsing.
+- Scan settings XML generation validated against device capabilities
+  (source, resolution, format and color mode).
+- Async eSCL HTTP client with scan job creation, page streaming
+  (503 retry, 404 end of batch) and cancellation.
+- CLI subcommands `doctor`, `capabilities`, `status` and `scan`, streaming
+  pages to disk (single file for platen, numbered files for ADF).

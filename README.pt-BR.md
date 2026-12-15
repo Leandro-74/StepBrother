@@ -18,16 +18,16 @@ O projeto começa com eSCL/AirScan porque é o protocolo aberto mais comum em sc
 
 ## Funcionalidades
 
-- Descobrir scanners eSCL/AirScan na rede local.
+- Descobrir scanners eSCL/AirScan na rede local. (planejado)
 - Consultar as capacidades do equipamento antes de iniciar um trabalho.
 - Transmitir páginas do scanner para disco ou para clientes da API sem carregar lotes inteiros na memória.
 - Digitalizar no vidro, no ADF simplex e no ADF duplex.
-- Montar documentos com várias páginas a partir das páginas digitalizadas.
-- Expor uma API HTTP local versionada com documentação OpenAPI.
-- Operar por CLI ou por aplicativo desktop.
+- Montar documentos com várias páginas a partir das páginas digitalizadas. (planejado)
+- Expor uma API HTTP local versionada com documentação OpenAPI. (planejado)
+- Operar por CLI ou por aplicativo desktop. (aplicativo desktop planejado)
 - Funcionar offline, sem conta na nuvem e sem telemetria.
 
-O marco atual fornece o esqueleto do espaço de trabalho e o ponto de entrada da CLI. A prova de conceito do eSCL é o próximo passo.
+O marco atual (M0) inclui o esqueleto do espaço de trabalho, o modelo de domínio do núcleo, o adaptador eSCL/AirScan e os comandos de CLI `doctor`, `capabilities`, `status` e `scan`. A descoberta na rede, a API HTTP local e o aplicativo desktop estão planejados para marcos posteriores.
 
 ## Requisitos
 
@@ -59,19 +59,25 @@ cargo build --workspace
 cargo run -p stepbrother-cli -- --help
 ```
 
-O comando mostra os subcomandos disponíveis. Neste estágio, `doctor` mostra o estágio de compilação e a versão.
+O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o estágio de desenvolvimento, o sistema operacional e a arquitetura. Os comandos `capabilities`, `status` e `scan` conversam com um scanner eSCL pela rede.
 
 ### Primeira execução
 
 1. Compile o espaço de trabalho com `cargo build --workspace`.
 2. Execute `cargo run -p stepbrother-cli -- doctor`.
 3. Confira a versão e o estágio de desenvolvimento impressos.
+4. Inspecione um scanner: `cargo run -p stepbrother-cli -- capabilities --device http://192.0.2.50`.
+5. Confira o status do scanner: `cargo run -p stepbrother-cli -- status --device http://192.0.2.50`.
+6. Digitalize uma página no vidro: `cargo run -p stepbrother-cli -- scan --device http://192.0.2.50 --out scan.jpg`. Os padrões são fonte vidro, 200 dpi, JPEG, modo de cor e página A4.
 
 ### Opções
 
 - `--help`: mostra os comandos disponíveis.
 - `--version`: mostra a versão do StepBrother.
 - `doctor`: mostra diagnóstico do ambiente local e da compilação.
+- `capabilities --device <url>`: mostra as capacidades do scanner por fonte.
+- `status --device <url>`: mostra o estado atual do scanner.
+- `scan --device <url> --out <path>`: digitaliza páginas para um arquivo (vidro) ou arquivos numerados (ADF). Opções: `--source`, `--dpi`, `--format`, `--color` e `--page-size`.
 
 ## Estrutura do projeto
 
@@ -79,7 +85,7 @@ O comando mostra os subcomandos disponíveis. Neste estágio, `doctor` mostra o 
 StepBrother/
 ├── crates/
 │   ├── stepbrother-core/   # modelo de domínio e taxonomia de erros
-│   ├── stepbrother-escl/   # esqueleto do adaptador eSCL/AirScan
+│   ├── stepbrother-escl/   # adaptador do protocolo eSCL/AirScan
 │   └── stepbrother-cli/    # interface de linha de comando
 ├── docs/
 │   └── architecture-v1.2.md
@@ -91,7 +97,7 @@ StepBrother/
 
 `stepbrother-core` define o modelo de domínio e a taxonomia de erros. Ele não depende de HTTP, GUI ou CLI. Os adaptadores de protocolo dependem do núcleo, e cada adaptador implementa um protocolo de rede.
 
-`stepbrother-escl` é o primeiro adaptador. Ele vai expor as capacidades do scanner, criar trabalhos de digitalização, transmitir páginas em fluxo contínuo e tratar cancelamento. A API HTTP local e o aplicativo desktop vão usar as mesmas primitivas do núcleo.
+`stepbrother-escl` é o primeiro adaptador. Ele expõe as capacidades do scanner, cria trabalhos de digitalização, transmite páginas em fluxo contínuo e trata cancelamento. A API HTTP local e o aplicativo desktop vão usar as mesmas primitivas do núcleo.
 
 ## Solução de problemas
 
@@ -108,7 +114,7 @@ Antes de enviar uma alteração, execute:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --all-targets
 ```
 
 ## Licença
