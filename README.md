@@ -77,8 +77,8 @@ The command prints the available subcommands. `doctor` prints the version, devel
 - `doctor`: prints local environment and build diagnostics.
 - `capabilities --device <url>`: prints scanner capabilities per source.
 - `status --device <url>`: prints the current scanner state.
-- `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source`, `--dpi`, `--format`, `--color` and `--page-size`.
-- `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start. Scanned pages are captured as JPEG and kept in a temporary folder; when a batch finishes, a popup offers to save as JPG (single file, or a numbered-pages folder for multiple pages), save as a single multipage PDF, scan another page, or discard. The default output folder is `StepBrother` inside the Documents folder.
+- `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source` (`platen`, `adf`, `adf-duplex` or `auto`, which uses the ADF when paper is loaded and the platen otherwise), `--dpi`, `--format`, `--color` and `--page-size`.
+- `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start. Scanned pages are captured as JPEG and kept in a temporary folder; when a batch finishes, a popup offers to save as JPG (single file, or a numbered-pages folder for multiple pages), save as a single multipage PDF, scan another page, or discard. The default output folder is `StepBrother` inside the Documents folder. The scan source defaults to `auto` (ADF when paper is loaded, platen otherwise) and can be changed in the settings form.
 
 ## Project structure
 

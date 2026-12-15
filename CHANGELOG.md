@@ -26,4 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   TOML config file. Finished scans go to a popup that saves the captured
   pages (default folder `StepBrother` inside Documents) as a single JPG
   file, a numbered-pages JPG folder, or one multipage PDF, or scans
-  another page.
+  another page. The scan source defaults to `auto` in the TUI (also
+  available as `--source auto` in the CLI): the ADF is used when paper is
+  loaded, otherwise the platen.

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use stepbrother_core::{ColorMode, DocumentStream, ScanSettings, ScanSource};
-use stepbrother_escl::EsclClient;
+use stepbrother_escl::{AdfState, EsclClient};
 use tokio::io::AsyncWriteExt;
 
 mod config;
@@ -47,7 +47,7 @@ enum Command {
         #[arg(long)]
         device: String,
 
-        /// Input source.
+        /// Input source. `auto` uses the ADF when paper is loaded, otherwise the platen.
         #[arg(long, value_enum, default_value_t = SourceArg::Platen)]
         source: SourceArg,
 
@@ -84,6 +84,7 @@ enum Command {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SourceArg {
+    Auto,
     Platen,
     Adf,
     AdfDuplex,
@@ -92,10 +93,20 @@ enum SourceArg {
 impl From<SourceArg> for ScanSource {
     fn from(value: SourceArg) -> Self {
         match value {
-            SourceArg::Platen => Self::Platen,
+            // `Auto` is resolved from the scanner status before conversion.
+            SourceArg::Auto | SourceArg::Platen => Self::Platen,
             SourceArg::Adf => Self::AdfSimplex,
             SourceArg::AdfDuplex => Self::AdfDuplex,
         }
+    }
+}
+
+/// Pick the scan source for `auto` mode from the reported ADF state:
+/// ADF when paper is loaded or feeding, platen otherwise.
+pub(crate) fn auto_source(adf_state: Option<AdfState>) -> ScanSource {
+    match adf_state {
+        Some(AdfState::Loaded) | Some(AdfState::Processing) => ScanSource::AdfSimplex,
+        _ => ScanSource::Platen,
     }
 }
 
@@ -218,12 +229,23 @@ async fn main() -> Result<()> {
             }
             validate_output_extension(&out, format)?;
 
-            let source: ScanSource = source.into();
             let client = EsclClient::new(&device).context("invalid scanner URL")?;
             let capabilities = client
                 .capabilities()
                 .await
                 .context("failed to read scanner capabilities")?;
+            let source: ScanSource = match source {
+                SourceArg::Auto => {
+                    let status = client
+                        .status()
+                        .await
+                        .context("failed to read scanner status")?;
+                    let resolved = auto_source(status.adf_state);
+                    println!("Source: {} (auto)", source_name(resolved));
+                    resolved
+                }
+                other => other.into(),
+            };
             let settings = ScanSettings {
                 source,
                 resolution_dpi: dpi,
@@ -447,6 +469,18 @@ mod tests {
 
         let path = output_path(Path::new("scans"), 2, ScanSource::AdfSimplex, "pdf");
         assert_eq!(path, PathBuf::from("scans/page-2.pdf"));
+    }
+
+    #[test]
+    fn auto_source_follows_adf_state() {
+        assert_eq!(auto_source(Some(AdfState::Loaded)), ScanSource::AdfSimplex);
+        assert_eq!(
+            auto_source(Some(AdfState::Processing)),
+            ScanSource::AdfSimplex
+        );
+        assert_eq!(auto_source(Some(AdfState::Empty)), ScanSource::Platen);
+        assert_eq!(auto_source(Some(AdfState::Jam)), ScanSource::Platen);
+        assert_eq!(auto_source(None), ScanSource::Platen);
     }
 
     #[test]

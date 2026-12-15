@@ -20,20 +20,47 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 use stepbrother_core::{ColorMode, ScanSettings, ScanSource};
-use stepbrother_escl::{Capabilities, EsclClient};
+use stepbrother_escl::{AdfState, Capabilities, EsclClient};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::{
-    config, content_type_extension,
+    auto_source, config, content_type_extension,
     pdf::{PdfPage, assemble_pdf, jpeg_info},
 };
 
-const SOURCES: [ScanSource; 3] = [
-    ScanSource::Platen,
-    ScanSource::AdfSimplex,
-    ScanSource::AdfDuplex,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceChoice {
+    Auto,
+    Platen,
+    Adf,
+    AdfDuplex,
+}
+
+const SOURCE_CHOICES: [SourceChoice; 4] = [
+    SourceChoice::Auto,
+    SourceChoice::Platen,
+    SourceChoice::Adf,
+    SourceChoice::AdfDuplex,
 ];
+
+fn source_choice_label(choice: SourceChoice) -> &'static str {
+    match choice {
+        SourceChoice::Auto => "auto",
+        SourceChoice::Platen => "platen",
+        SourceChoice::Adf => "ADF",
+        SourceChoice::AdfDuplex => "ADF duplex",
+    }
+}
+
+fn resolve_source(choice: SourceChoice, adf_state: Option<AdfState>) -> ScanSource {
+    match choice {
+        SourceChoice::Auto => auto_source(adf_state),
+        SourceChoice::Platen => ScanSource::Platen,
+        SourceChoice::Adf => ScanSource::AdfSimplex,
+        SourceChoice::AdfDuplex => ScanSource::AdfDuplex,
+    }
+}
 const COLOR_MODES: [ColorMode; 3] = [
     ColorMode::Color,
     ColorMode::Grayscale,
@@ -127,6 +154,7 @@ struct App {
     client: Option<EsclClient>,
     capabilities: Option<Capabilities>,
     device_state: String,
+    adf_state: Option<AdfState>,
     focus: Focus,
     source_idx: usize,
     color_idx: usize,
@@ -149,6 +177,7 @@ impl App {
             client: None,
             capabilities: None,
             device_state: "not connected".to_owned(),
+            adf_state: None,
             focus: Focus::Device,
             source_idx: 0,
             color_idx: 0,
@@ -316,7 +345,7 @@ impl App {
 
     fn cycle_focused(&mut self, forward: bool) {
         match self.focus {
-            Focus::Source => cycle(&mut self.source_idx, SOURCES.len(), forward),
+            Focus::Source => cycle(&mut self.source_idx, SOURCE_CHOICES.len(), forward),
             Focus::Color => cycle(&mut self.color_idx, COLOR_MODES.len(), forward),
             Focus::PageSize => cycle(&mut self.page_size_idx, PAGE_SIZES.len(), forward),
             _ => {}
@@ -340,7 +369,15 @@ impl App {
 
         self.capture_dpi = dpi;
 
-        let source = SOURCES[self.source_idx];
+        let choice = SOURCE_CHOICES[self.source_idx];
+        let source = resolve_source(choice, self.adf_state);
+        if choice == SourceChoice::Auto {
+            self.log(format!(
+                "Auto source: using {} (ADF state: {:?}).",
+                source_label(source),
+                self.adf_state
+            ));
+        }
         // Pages are always captured as JPEG; the user picks the final
         // format (JPG files or an assembled PDF) when the scan finishes.
         let settings = ScanSettings {
@@ -422,7 +459,6 @@ impl App {
             "Keeping {} page(s); scanning another page.",
             self.buffered_pages.len()
         ));
-        self.start_scan();
     }
 
     fn finalize_jpg(&mut self) {
@@ -663,11 +699,18 @@ async fn event_loop(
             }
             Some(Action::Connect) => connect(app).await,
             Some(Action::RefreshStatus) => refresh_status(app).await,
-            Some(Action::StartScan) => app.start_scan(),
+            Some(Action::StartScan) => {
+                refresh_status(app).await;
+                app.start_scan();
+            }
             Some(Action::CancelScan) => app.request_cancel(),
             Some(Action::SaveAsJpg) => app.finalize_jpg(),
             Some(Action::SaveAsPdf) => app.finalize_pdf(),
-            Some(Action::ScanAnotherPage) => app.scan_another_page(),
+            Some(Action::ScanAnotherPage) => {
+                app.scan_another_page();
+                refresh_status(app).await;
+                app.start_scan();
+            }
             Some(Action::DiscardPages) => {
                 app.discard_buffered_pages();
                 app.log("Pages discarded.");
@@ -722,6 +765,7 @@ async fn refresh_status(app: &mut App) {
     };
     match client.status().await {
         Ok(status) => {
+            app.adf_state = status.adf_state;
             app.device_state = format!("{:?}", status.state);
             if let Some(adf_state) = status.adf_state {
                 app.device_state = format!("{} (ADF: {adf_state:?})", app.device_state);
@@ -971,7 +1015,10 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     }
 
     let rows: [(&str, String); 5] = [
-        ("Source", source_label(SOURCES[app.source_idx]).to_owned()),
+        (
+            "Source",
+            source_choice_label(SOURCE_CHOICES[app.source_idx]).to_owned(),
+        ),
         ("DPI", app.dpi_input.clone()),
         ("Color", color_label(COLOR_MODES[app.color_idx]).to_owned()),
         ("Page size", PAGE_SIZES[app.page_size_idx].to_owned()),
@@ -1215,13 +1262,37 @@ mod tests {
     fn arrows_cycle_enum_values() {
         let mut app = App::new(String::new());
         app.focus = Focus::Source;
+        assert_eq!(SOURCE_CHOICES[app.source_idx], SourceChoice::Auto);
         app.handle_key(key(KeyCode::Right));
-        assert_eq!(SOURCES[app.source_idx], ScanSource::AdfSimplex);
+        assert_eq!(SOURCE_CHOICES[app.source_idx], SourceChoice::Platen);
         app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Right));
-        assert_eq!(SOURCES[app.source_idx], ScanSource::Platen);
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(SOURCE_CHOICES[app.source_idx], SourceChoice::Auto);
         app.handle_key(key(KeyCode::Left));
-        assert_eq!(SOURCES[app.source_idx], ScanSource::AdfDuplex);
+        assert_eq!(SOURCE_CHOICES[app.source_idx], SourceChoice::AdfDuplex);
+    }
+
+    #[test]
+    fn auto_source_uses_adf_only_when_paper_is_loaded() {
+        assert_eq!(
+            resolve_source(SourceChoice::Auto, Some(AdfState::Loaded)),
+            ScanSource::AdfSimplex
+        );
+        assert_eq!(
+            resolve_source(SourceChoice::Auto, Some(AdfState::Empty)),
+            ScanSource::Platen
+        );
+        assert_eq!(resolve_source(SourceChoice::Auto, None), ScanSource::Platen);
+        // Explicit choices ignore the ADF state.
+        assert_eq!(
+            resolve_source(SourceChoice::Adf, Some(AdfState::Empty)),
+            ScanSource::AdfSimplex
+        );
+        assert_eq!(
+            resolve_source(SourceChoice::Platen, Some(AdfState::Loaded)),
+            ScanSource::Platen
+        );
     }
 
     #[test]
