@@ -3,24 +3,41 @@
 Curated lessons and gotchas. Add an entry when a non-obvious behavior is
 discovered; keep entries short and factual.
 
-## 2026-12-15 — Some eSCL devices ignore resolution, region and format
+## 2026-12-15 — `ScanSettings` wire format is enforced strictly
 
-Observed on a Brother printer/scanner (eSCL 2.63) during M0 validation with
-blank pages:
+Observed on a Brother printer/scanner (eSCL 2.63) during M0 validation:
+scans always came back as a fixed-geometry JPEG from the platen,
+regardless of the requested source, DPI, region or format. The root
+cause was our `ScanSettings` XML deviating from the wire format used by
+established eSCL clients (checked against sane-airscan):
 
-- Scans requested at 100, 200 and 600 dpi returned identical image
-  geometry (1680x2195), and an A5 region produced the same geometry as A4.
-  The device appears to ignore `pwg:XResolution`/`pwg:YResolution` and the
-  `pwg:ScanRegion` in `ScanSettings`.
-- A request for `application/pdf` was answered with `image/jpeg`, even
-  though the device advertises PDF in its capabilities.
-- An empty ADF still returned one blank page.
+- The ADF `InputSource` value is `Feeder`, not `ADF`.
+- `ColorMode`, `XResolution`, `YResolution` and `Duplex` live in the
+  `scan:` namespace, not `pwg:`.
+- `ScanRegion` carries
+  `pwg:ContentRegionUnits` = `escl:ThreeHundredthsOfInches` (region
+  dimensions are in 1/300 inch, independent of the requested DPI), with
+  elements ordered `ContentRegionUnits`, `XOffset`, `YOffset`, `Width`,
+  `Height`.
+- `Duplex` is sent for every ADF job (`true`/`false`), not only duplex.
 
-Consequences for the client:
+Devices that reject the settings silently fall back to defaults instead
+of returning an error, so a wrong wire format looks like "settings
+ignored". The client now generates the sane-airscan-compatible form.
 
-- Trust the returned `Content-Type`, not the requested format, when naming
-  output files. The CLI saves with the actual content extension and prints
-  a warning when it differs from the requested format.
-- Do not assume requested DPI or page size is reflected in the returned
-  image on every device. Verify against more hardware before relying on
-  `ScanRegion` scaling.
+Even with correct settings, do not assume the returned document matches
+the request: trust the returned `Content-Type` when naming output
+files. The CLI/TUI save with the actual content extension and warn when
+it differs from the requested format.
+
+## 2026-12-15 — Brother ADF: premature 404 between pages
+
+The same Brother device answers `404` to the next `NextDocument`
+request when it is sent immediately after a page in ADF mode, ending
+the batch early (verified in sane-airscan for Brother MFC-L2710DW).
+`EsclClient` waits at least one second — or half the previous load
+time, whichever is larger — between successive document loads.
+
+Also observed: an ADF job on an empty feeder returns one blank page
+instead of an error, and `ScannerAdfLoaded` is only reported once
+paper is fully seated against the sensor.

@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::{
@@ -16,6 +17,7 @@ pub struct EsclClient {
     http: Client,
     retry_delay: Duration,
     max_attempts: u32,
+    last_load_duration: Arc<Mutex<Option<Duration>>>,
 }
 
 impl EsclClient {
@@ -41,6 +43,7 @@ impl EsclClient {
             http,
             retry_delay: Duration::from_secs(2),
             max_attempts: 30,
+            last_load_duration: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -127,6 +130,19 @@ impl EsclClient {
     /// `503 Service Unavailable` is retried with a fixed delay. `404 Not
     /// Found` means the batch is complete and returns `Ok(None)`.
     pub async fn next_document(&self, job_url: &Url) -> Result<Option<DocumentStream>> {
+        // Some devices (notably Brother) answer 404 prematurely when the
+        // next document is requested immediately after the previous page
+        // in ADF mode. Wait at least one second (or half the previous
+        // load time) between successive loads.
+        let previous = *self
+            .last_load_duration
+            .lock()
+            .expect("last load duration lock");
+        if let Some(previous) = previous {
+            tokio::time::sleep(Duration::from_secs(1).max(previous / 2)).await;
+        }
+        let started = Instant::now();
+
         let url = next_document_url(job_url)?;
 
         for attempt in 0..self.max_attempts {
@@ -150,6 +166,11 @@ impl EsclClient {
                     let stream = response
                         .bytes_stream()
                         .map(|result| result.map_err(map_request_error));
+
+                    *self
+                        .last_load_duration
+                        .lock()
+                        .expect("last load duration lock") = Some(started.elapsed());
 
                     return Ok(Some(DocumentStream {
                         content_type,
@@ -428,7 +449,14 @@ mod tests {
         }
         assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xD9]);
 
+        // A subsequent load must wait before asking for the next page
+        // (Brother ADF quirk: premature 404 without the delay).
+        let waited = Instant::now();
         assert!(client.next_document(&job_url).await.expect("end").is_none());
+        assert!(
+            waited.elapsed() >= Duration::from_millis(900),
+            "next_document should delay between loads"
+        );
     }
 
     #[tokio::test]
