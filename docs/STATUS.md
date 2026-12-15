@@ -34,8 +34,9 @@ Last updated: 2026-12-15.
     tops both READMEs and is embedded as the Windows executable icon.
 - Issues #3 (TUI), #4 (discovery), #5 (presets) and #6 (API) were
   closed when their betas were merged.
-- Release `v0.1.0` is prepared from this commit (see `CHANGELOG.md`
-  and the tag-triggered release workflow).
+- Release `v0.1.1` is prepared from this commit (see `CHANGELOG.md`
+  and the tag-triggered release workflow). `v0.1.0` was published
+  earlier on 2026-12-15.
 - No work in progress. The next unit of work starts on a new
   short-lived `beta/<feature>` branch from `main`, with a GitHub issue
   opened first.
