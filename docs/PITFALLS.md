@@ -12,6 +12,11 @@ cause was our `ScanSettings` XML deviating from the wire format used by
 established eSCL clients (checked against sane-airscan):
 
 - The ADF `InputSource` value is `Feeder`, not `ADF`.
+- `pwg:Version` in `ScanSettings` is always `2.0`, even when the device
+  reports a newer eSCL version (e.g. `2.63`) in its capabilities.
+  Sending the capabilities version made this Brother device discard the
+  whole settings document and fall back to platen defaults; with `2.0`
+  the same request scanned both ADF sheets at the requested resolution.
 - `ColorMode`, `XResolution`, `YResolution` and `Duplex` live in the
   `scan:` namespace, not `pwg:`.
 - `ScanRegion` carries
@@ -20,6 +25,11 @@ established eSCL clients (checked against sane-airscan):
   elements ordered `ContentRegionUnits`, `XOffset`, `YOffset`, `Width`,
   `Height`.
 - `Duplex` is sent for every ADF job (`true`/`false`), not only duplex.
+- No inter-element whitespace: the pretty-printed form (newlines and
+  indentation) was also discarded by this device, falling back to
+  platen defaults. The generator emits compact XML with no whitespace
+  between elements, matching reference clients byte-for-byte (pinned by
+  a unit test).
 
 Devices that reject the settings silently fall back to defaults instead
 of returning an error, so a wrong wire format looks like "settings

@@ -101,7 +101,7 @@ impl EsclClient {
         let response = self
             .http
             .post(self.endpoint("ScanJobs")?)
-            .header(CONTENT_TYPE, "text/xml")
+            .header(CONTENT_TYPE, "text/xml; charset=utf-8")
             .body(body)
             .send()
             .await

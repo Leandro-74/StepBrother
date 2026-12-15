@@ -46,57 +46,26 @@ pub fn scan_settings_xml(capabilities: &Capabilities, settings: &ScanSettings) -
         ColorMode::Grayscale => "Grayscale8",
         ColorMode::BlackAndWhite => "BlackAndWhite1",
     };
-    let version = if capabilities.version.is_empty() {
-        "2.0"
-    } else {
-        capabilities.version.as_str()
-    };
+    // Established eSCL clients always send Version 2.0 in ScanSettings,
+    // even when the device reports a newer version in its capabilities.
+    let version = "2.0";
 
     // Element names, namespaces and order follow the wire format used by
     // established eSCL clients; several devices silently fall back to
     // default settings when they do not match.
-    let mut xml = String::new();
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\" xmlns:escl=\"http://schemas.hp.com/imaging/escl/2011/05/03\">\n");
-    xml.push_str(&format!(
-        "  <pwg:Version>{}</pwg:Version>\n",
-        escape_xml(version)
-    ));
-    xml.push_str("  <pwg:ScanRegions>\n");
-    xml.push_str("    <pwg:ScanRegion>\n");
-    xml.push_str(
-        "      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>\n",
+    // Compact form without inter-element whitespace: some device parsers
+    // reject the pretty-printed variant and fall back to defaults.
+    let duplex_element = if settings.source != ScanSource::Platen {
+        format!("<scan:Duplex>{duplex}</scan:Duplex>")
+    } else {
+        String::new()
+    };
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><scan:ScanSettings xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\" xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\"><pwg:Version>{}</pwg:Version><pwg:ScanRegions><pwg:ScanRegion><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset><pwg:Width>{width}</pwg:Width><pwg:Height>{height}</pwg:Height></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>{input_source}</pwg:InputSource><scan:ColorMode>{color_mode}</scan:ColorMode><pwg:DocumentFormat>{format}</pwg:DocumentFormat><scan:DocumentFormatExt>{format}</scan:DocumentFormatExt><scan:XResolution>{}</scan:XResolution><scan:YResolution>{}</scan:YResolution>{duplex_element}</scan:ScanSettings>",
+        escape_xml(version),
+        settings.resolution_dpi,
+        settings.resolution_dpi,
     );
-    xml.push_str("      <pwg:XOffset>0</pwg:XOffset>\n");
-    xml.push_str("      <pwg:YOffset>0</pwg:YOffset>\n");
-    xml.push_str(&format!("      <pwg:Width>{width}</pwg:Width>\n"));
-    xml.push_str(&format!("      <pwg:Height>{height}</pwg:Height>\n"));
-    xml.push_str("    </pwg:ScanRegion>\n");
-    xml.push_str("  </pwg:ScanRegions>\n");
-    xml.push_str(&format!(
-        "  <pwg:InputSource>{input_source}</pwg:InputSource>\n"
-    ));
-    xml.push_str(&format!(
-        "  <scan:ColorMode>{color_mode}</scan:ColorMode>\n"
-    ));
-    xml.push_str(&format!(
-        "  <pwg:DocumentFormat>{format}</pwg:DocumentFormat>\n"
-    ));
-    xml.push_str(&format!(
-        "  <scan:DocumentFormatExt>{format}</scan:DocumentFormatExt>\n"
-    ));
-    xml.push_str(&format!(
-        "  <scan:XResolution>{}</scan:XResolution>\n",
-        settings.resolution_dpi
-    ));
-    xml.push_str(&format!(
-        "  <scan:YResolution>{}</scan:YResolution>\n",
-        settings.resolution_dpi
-    ));
-    if settings.source != ScanSource::Platen {
-        xml.push_str(&format!("  <scan:Duplex>{duplex}</scan:Duplex>\n"));
-    }
-    xml.push_str("</scan:ScanSettings>\n");
 
     Ok(xml)
 }
@@ -225,11 +194,25 @@ mod tests {
     }
 
     #[test]
+    fn generates_compact_adf_xml_matching_reference_clients() {
+        let xml = scan_settings_xml(
+            &capabilities(),
+            &settings(ScanSource::AdfSimplex, 300, "jpeg"),
+        )
+        .expect("valid settings");
+
+        assert_eq!(
+            xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><scan:ScanSettings xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\" xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\"><pwg:Version>2.0</pwg:Version><pwg:ScanRegions><pwg:ScanRegion><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset><pwg:Width>2481</pwg:Width><pwg:Height>3507</pwg:Height></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>Feeder</pwg:InputSource><scan:ColorMode>RGB24</scan:ColorMode><pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat><scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt><scan:XResolution>300</scan:XResolution><scan:YResolution>300</scan:YResolution><scan:Duplex>false</scan:Duplex></scan:ScanSettings>"
+        );
+    }
+
+    #[test]
     fn generates_platen_jpeg_settings() {
         let xml = scan_settings_xml(&capabilities(), &settings(ScanSource::Platen, 200, "jpeg"))
             .expect("valid settings");
 
-        assert!(xml.contains("<pwg:Version>2.63</pwg:Version>"));
+        assert!(xml.contains("<pwg:Version>2.0</pwg:Version>"));
         assert!(xml.contains("<pwg:InputSource>Platen</pwg:InputSource>"));
         assert!(xml.contains("<pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>"));
         assert!(xml.contains("<scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt>"));
