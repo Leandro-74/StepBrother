@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: stepbrother
+            suffix: linux-x86_64.tar.gz
+          - os: windows-latest
+            binary: stepbrother.exe
+            suffix: windows-x86_64.zip
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p stepbrother-cli
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf "stepbrother-${GITHUB_REF_NAME}-${{ matrix.suffix }}" -C target/release "${{ matrix.binary }}"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "target/release/${{ matrix.binary }}" -DestinationPath "stepbrother-$env:GITHUB_REF_NAME-${{ matrix.suffix }}"
+      - name: Upload release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: stepbrother-${{ github.ref_name }}-${{ matrix.suffix }}
