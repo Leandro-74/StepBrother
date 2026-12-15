@@ -5,8 +5,15 @@ use std::time::{Duration, Instant};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use stepbrother_core::{Result, ScannerError};
 
-/// mDNS service type advertised by eSCL/AirScan scanners.
-pub const ESCL_SERVICE_TYPE: &str = "_escl._tcp.local.";
+/// mDNS service types advertised by eSCL/AirScan scanners.
+///
+/// `_uscan`/`_uscans` are the standard AirPrint scan types; `_escl` is
+/// advertised by some vendors.
+pub const ESCL_SERVICE_TYPES: [&str; 3] = [
+    "_uscan._tcp.local.",
+    "_uscans._tcp.local.",
+    "_escl._tcp.local.",
+];
 
 /// A scanner found through passive mDNS browsing.
 ///
@@ -22,12 +29,14 @@ pub struct DiscoveredScanner {
     pub addresses: Vec<IpAddr>,
     /// Announced port (usually 80).
     pub port: u16,
+    /// Whether the service is the TLS variant (`_uscans`).
+    pub secure: bool,
 }
 
 impl DiscoveredScanner {
     /// Returns the scanner base URL for display or manual connection.
     pub fn base_url(&self) -> String {
-        base_url(&self.hostname, self.port, &self.addresses)
+        base_url(&self.hostname, self.port, &self.addresses, self.secure)
     }
 }
 
@@ -37,17 +46,25 @@ impl DiscoveredScanner {
 /// connect to any discovered device.
 pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredScanner>> {
     let daemon = ServiceDaemon::new().map_err(map_error)?;
-    let receiver = daemon.browse(ESCL_SERVICE_TYPE).map_err(map_error)?;
+    let mut receivers = Vec::with_capacity(ESCL_SERVICE_TYPES.len());
+    for service_type in ESCL_SERVICE_TYPES {
+        receivers.push(daemon.browse(service_type).map_err(map_error)?);
+    }
 
     let deadline = Instant::now() + timeout;
     let mut found = Vec::new();
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        match receiver.recv_timeout(remaining) {
-            Ok(ServiceEvent::ServiceResolved(info)) => {
-                found.push(from_service_info(&info));
+    while Instant::now() < deadline {
+        let mut received_any = false;
+        for receiver in &receivers {
+            while let Ok(event) = receiver.try_recv() {
+                received_any = true;
+                if let ServiceEvent::ServiceResolved(info) = event {
+                    found.push(from_service_info(&info));
+                }
             }
-            Ok(_) => {}
-            Err(_) => break,
+        }
+        if !received_any {
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -69,14 +86,19 @@ fn from_service_info(info: &ServiceInfo) -> DiscoveredScanner {
         hostname: info.get_hostname().trim_end_matches('.').to_owned(),
         addresses,
         port: info.get_port(),
+        secure: info.get_type().starts_with("_uscans."),
     }
 }
 
 fn service_name(fullname: &str) -> String {
-    let name = fullname
-        .strip_suffix(ESCL_SERVICE_TYPE)
-        .unwrap_or(fullname)
-        .trim_end_matches('.');
+    let mut name = fullname;
+    for service_type in ESCL_SERVICE_TYPES {
+        if let Some(stripped) = name.strip_suffix(service_type) {
+            name = stripped;
+            break;
+        }
+    }
+    let name = name.trim_end_matches('.');
     if name.is_empty() {
         fullname.trim_end_matches('.').to_owned()
     } else {
@@ -84,18 +106,19 @@ fn service_name(fullname: &str) -> String {
     }
 }
 
-fn base_url(hostname: &str, port: u16, addresses: &[IpAddr]) -> String {
+fn base_url(hostname: &str, port: u16, addresses: &[IpAddr], secure: bool) -> String {
+    let scheme = if secure { "https" } else { "http" };
     if let Some(ip) = addresses.iter().find(|addr| addr.is_ipv4()) {
-        return format!("http://{ip}:{port}");
+        return format!("{scheme}://{ip}:{port}");
     }
     if let Some(ip) = addresses.first() {
-        return format!("http://[{ip}]:{port}");
+        return format!("{scheme}://[{ip}]:{port}");
     }
     let host = hostname.trim_end_matches('.');
     if host.contains(':') && !host.starts_with('[') {
-        format!("http://[{host}]:{port}")
+        format!("{scheme}://[{host}]:{port}")
     } else {
-        format!("http://{host}:{port}")
+        format!("{scheme}://{host}:{port}")
     }
 }
 
@@ -115,6 +138,7 @@ mod tests {
             hostname: format!("{name}.local"),
             addresses: Vec::new(),
             port: 80,
+            secure: false,
         }
     }
 
@@ -123,8 +147,12 @@ mod tests {
         let v6: IpAddr = "fd00::1".parse().expect("v6");
         let v4: IpAddr = "192.0.2.50".parse().expect("v4");
         assert_eq!(
-            base_url("printer.local.", 80, &[v6, v4]),
+            base_url("printer.local.", 80, &[v6, v4], false),
             "http://192.0.2.50:80"
+        );
+        assert_eq!(
+            base_url("printer.local.", 443, &[v4], true),
+            "https://192.0.2.50:443"
         );
     }
 
@@ -132,16 +160,16 @@ mod tests {
     fn base_url_brackets_ipv6_addresses() {
         let v6: IpAddr = "fd00::1".parse().expect("v6");
         assert_eq!(
-            base_url("printer.local.", 8080, &[v6]),
+            base_url("printer.local.", 8080, &[v6], false),
             "http://[fd00::1]:8080"
         );
-        assert_eq!(base_url("fd00::1", 80, &[]), "http://[fd00::1]:80");
+        assert_eq!(base_url("fd00::1", 80, &[], false), "http://[fd00::1]:80");
     }
 
     #[test]
     fn base_url_falls_back_to_hostname_without_trailing_dot() {
         assert_eq!(
-            base_url("printer.local.", 80, &[]),
+            base_url("printer.local.", 80, &[], false),
             "http://printer.local:80"
         );
     }
@@ -150,6 +178,10 @@ mod tests {
     fn service_name_strips_the_service_type() {
         assert_eq!(
             service_name("Brother DCP-T820DW._escl._tcp.local."),
+            "Brother DCP-T820DW"
+        );
+        assert_eq!(
+            service_name("Brother DCP-T820DW._uscan._tcp.local."),
             "Brother DCP-T820DW"
         );
         assert_eq!(service_name("Plain Name"), "Plain Name");

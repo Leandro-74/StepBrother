@@ -1475,6 +1475,7 @@ mod tests {
             hostname: "BRW1234.local".to_owned(),
             addresses: vec!["192.0.2.50".parse().expect("ip")],
             port: 80,
+            secure: false,
         }];
         assert!(app.handle_key(key(KeyCode::Down)).is_none());
         assert!(app.apply_discovery_selection());
