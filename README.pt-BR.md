@@ -18,7 +18,7 @@ O projeto começa com eSCL/AirScan porque é o protocolo aberto mais comum em sc
 
 ## Funcionalidades
 
-- Descobrir scanners eSCL/AirScan na rede local. (planejado)
+- Descobrir scanners eSCL/AirScan na rede local.
 - Consultar as capacidades do equipamento antes de iniciar um trabalho.
 - Transmitir páginas do scanner para disco ou para clientes da API sem carregar lotes inteiros na memória.
 - Digitalizar no vidro, no ADF simplex e no ADF duplex.
@@ -59,26 +59,28 @@ cargo build --workspace
 cargo run -p stepbrother-cli -- --help
 ```
 
-O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o estágio de desenvolvimento, o sistema operacional e a arquitetura. Os comandos `capabilities`, `status` e `scan` conversam com um scanner eSCL pela rede. O comando `tui` abre uma interface terminal interativa para as mesmas operações.
+O comando mostra os subcomandos disponíveis. O `doctor` mostra a versão, o estágio de desenvolvimento, o sistema operacional e a arquitetura. O comando `discover` apenas escuta passivamente anúncios mDNS e nunca se conecta a um equipamento. Os comandos `capabilities`, `status` e `scan` conversam com um scanner eSCL pela rede. O comando `tui` abre uma interface terminal interativa para as mesmas operações.
 
 ### Primeira execução
 
 1. Compile o espaço de trabalho com `cargo build --workspace`.
 2. Execute `cargo run -p stepbrother-cli -- doctor`.
 3. Confira a versão e o estágio de desenvolvimento impressos.
-4. Inspecione um scanner: `cargo run -p stepbrother-cli -- capabilities --device http://192.0.2.50`.
-5. Confira o status do scanner: `cargo run -p stepbrother-cli -- status --device http://192.0.2.50`.
-6. Digitalize uma página no vidro: `cargo run -p stepbrother-cli -- scan --device http://192.0.2.50 --out scan.jpg`. Os padrões são fonte vidro, 200 dpi, JPEG, modo de cor e página A4.
+4. Descubra scanners na rede local: `cargo run -p stepbrother-cli -- discover`. A descoberta é passiva e não contata nenhum equipamento.
+5. Inspecione um scanner: `cargo run -p stepbrother-cli -- capabilities --device http://192.0.2.50`.
+6. Confira o status do scanner: `cargo run -p stepbrother-cli -- status --device http://192.0.2.50`.
+7. Digitalize uma página no vidro: `cargo run -p stepbrother-cli -- scan --device http://192.0.2.50 --out scan.jpg`. Os padrões são fonte vidro, 200 dpi, JPEG, modo de cor e página A4.
 
 ### Opções
 
 - `--help`: mostra os comandos disponíveis.
 - `--version`: mostra a versão do StepBrother.
 - `doctor`: mostra diagnóstico do ambiente local e da compilação.
+- `discover [--timeout <secs>]`: lista passivamente scanners eSCL anunciados via mDNS. Nenhum equipamento é contatado.
 - `capabilities --device <url>`: mostra as capacidades do scanner por fonte.
 - `status --device <url>`: mostra o estado atual do scanner.
 - `scan --device <url> --out <path>`: digitaliza páginas para um arquivo (vidro) ou arquivos numerados (ADF). Opções: `--source` (`platen`, `adf`, `adf-duplex` ou `auto`, que usa o ADF quando há papel carregado e o vidro caso contrário), `--dpi`, `--format`, `--color` e `--page-size`.
-- `tui [--device <url>]`: abre a interface terminal interativa. A última URL de scanner conectado é salva em um arquivo de configuração TOML (`%APPDATA%\StepBrother\config.toml` no Windows, `~/.config/stepbrother/config.toml` no Linux) e reutilizada na próxima abertura. As páginas são capturadas em JPEG e mantidas numa pasta temporária; quando um lote termina, um popup oferece salvar em JPG (arquivo único, ou pasta com páginas numeradas para várias páginas), salvar como um único PDF multipágina, escanear outra página ou descartar. A pasta de saída padrão é `StepBrother` dentro da pasta Documentos. A fonte de digitalização padrão é `auto` (ADF quando há papel carregado, vidro caso contrário) e pode ser alterada no formulário de configurações.
+- `tui [--device <url>]`: abre a interface terminal interativa. A última URL de scanner conectado é salva em um arquivo de configuração TOML (`%APPDATA%\StepBrother\config.toml` no Windows, `~/.config/stepbrother/config.toml` no Linux) e reutilizada na próxima abertura. As páginas são capturadas em JPEG e mantidas numa pasta temporária; quando um lote termina, um popup oferece salvar em JPG (arquivo único, ou pasta com páginas numeradas para várias páginas), salvar como um único PDF multipágina, escanear outra página ou descartar. A pasta de saída padrão é `StepBrother` dentro da pasta Documentos. A fonte de digitalização padrão é `auto` (ADF quando há papel carregado, vidro caso contrário) e pode ser alterada no formulário de configurações. Pressione `Ctrl+D` na TUI para navegar pelos scanners descobertos e preencher o campo de equipamento; a descoberta é passiva e não se conecta a nada.
 
 ## Estrutura do projeto
 

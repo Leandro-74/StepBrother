@@ -18,7 +18,7 @@ The project starts with eSCL/AirScan because it is the most common open protocol
 
 ## Features
 
-- Discover eSCL/AirScan scanners on the local network. (planned)
+- Discover eSCL/AirScan scanners on the local network.
 - Inspect device capabilities before starting a job.
 - Stream pages from the scanner to disk or API clients.
 - Scan from flatbed, ADF simplex and ADF duplex sources.
@@ -59,26 +59,28 @@ cargo build --workspace
 cargo run -p stepbrother-cli -- --help
 ```
 
-The command prints the available subcommands. `doctor` prints the version, development stage, operating system and architecture. The `capabilities`, `status` and `scan` commands talk to an eSCL scanner over the network. The `tui` command opens an interactive terminal UI for the same operations.
+The command prints the available subcommands. `doctor` prints the version, development stage, operating system and architecture. The `discover` command only listens passively to mDNS announcements and never connects to a device. The `capabilities`, `status` and `scan` commands talk to an eSCL scanner over the network. The `tui` command opens an interactive terminal UI for the same operations.
 
 ### First run
 
 1. Build the workspace with `cargo build --workspace`.
 2. Run `cargo run -p stepbrother-cli -- doctor`.
 3. Review the printed version and development stage.
-4. Inspect a scanner: `cargo run -p stepbrother-cli -- capabilities --device http://192.0.2.50`.
-5. Check scanner status: `cargo run -p stepbrother-cli -- status --device http://192.0.2.50`.
-6. Scan one platen page: `cargo run -p stepbrother-cli -- scan --device http://192.0.2.50 --out scan.jpg`. The defaults are platen source, 200 dpi, JPEG, color mode and A4 page size.
+4. Discover scanners on the local network: `cargo run -p stepbrother-cli -- discover`. Discovery is passive and does not contact any device.
+5. Inspect a scanner: `cargo run -p stepbrother-cli -- capabilities --device http://192.0.2.50`.
+6. Check scanner status: `cargo run -p stepbrother-cli -- status --device http://192.0.2.50`.
+7. Scan one platen page: `cargo run -p stepbrother-cli -- scan --device http://192.0.2.50 --out scan.jpg`. The defaults are platen source, 200 dpi, JPEG, color mode and A4 page size.
 
 ### Options
 
 - `--help`: shows the available commands.
 - `--version`: prints the StepBrother version.
 - `doctor`: prints local environment and build diagnostics.
+- `discover [--timeout <secs>]`: passively lists eSCL scanners advertised over mDNS. No device is contacted.
 - `capabilities --device <url>`: prints scanner capabilities per source.
 - `status --device <url>`: prints the current scanner state.
 - `scan --device <url> --out <path>`: scans pages to a file (platen) or numbered files (ADF). Options: `--source` (`platen`, `adf`, `adf-duplex` or `auto`, which uses the ADF when paper is loaded and the platen otherwise), `--dpi`, `--format`, `--color` and `--page-size`.
-- `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start. Scanned pages are captured as JPEG and kept in a temporary folder; when a batch finishes, a popup offers to save as JPG (single file, or a numbered-pages folder for multiple pages), save as a single multipage PDF, scan another page, or discard. The default output folder is `StepBrother` inside the Documents folder. The scan source defaults to `auto` (ADF when paper is loaded, platen otherwise) and can be changed in the settings form.
+- `tui [--device <url>]`: opens the interactive terminal UI. The last connected scanner URL is saved to a TOML config file (`%APPDATA%\StepBrother\config.toml` on Windows, `~/.config/stepbrother/config.toml` on Linux) and reused on the next start. Scanned pages are captured as JPEG and kept in a temporary folder; when a batch finishes, a popup offers to save as JPG (single file, or a numbered-pages folder for multiple pages), save as a single multipage PDF, scan another page, or discard. The default output folder is `StepBrother` inside the Documents folder. The scan source defaults to `auto` (ADF when paper is loaded, platen otherwise) and can be changed in the settings form. Press `Ctrl+D` in the TUI to browse discovered scanners and fill the device field; discovery is passive and connects to nothing.
 
 ## Project structure
 

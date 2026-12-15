@@ -296,7 +296,7 @@ stepbrother serve
 stepbrother doctor
 ```
 
-Status: `doctor`, `capabilities`, `status`, `scan` and an interactive terminal UI (`tui`, ratatui + crossterm) are implemented (with `--device <url>` where applicable); the remaining commands are planned.
+Status: `doctor`, `capabilities`, `status`, `scan`, `discover` (passive mDNS browsing; no device is contacted) and an interactive terminal UI (`tui`, ratatui + crossterm, with a `Ctrl+D` discovery picker) are implemented (with `--device <url>` where applicable); the remaining commands are planned.
 
 The CLI must be useful both for manual use and for scripts and automations, with support for JSON output (`--json`).
 

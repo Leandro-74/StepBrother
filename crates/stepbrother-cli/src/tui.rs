@@ -20,9 +20,9 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 use stepbrother_core::{ColorMode, ScanSettings, ScanSource};
-use stepbrother_escl::{AdfState, Capabilities, EsclClient};
+use stepbrother_escl::{AdfState, Capabilities, DiscoveredScanner, EsclClient, discover};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     auto_source, config, content_type_extension,
@@ -124,6 +124,7 @@ enum Action {
     SaveAsPdf,
     ScanAnotherPage,
     DiscardPages,
+    Discover,
 }
 
 #[derive(Debug)]
@@ -168,6 +169,10 @@ struct App {
     session_temp: Option<PathBuf>,
     capture_dpi: u32,
     popup: Option<Popup>,
+    discovery_open: bool,
+    discovery_results: Vec<DiscoveredScanner>,
+    discovery_selected: usize,
+    discovery_rx: Option<oneshot::Receiver<Result<Vec<DiscoveredScanner>>>>,
 }
 
 impl App {
@@ -191,6 +196,10 @@ impl App {
             session_temp: None,
             capture_dpi: 200,
             popup: None,
+            discovery_open: false,
+            discovery_results: Vec::new(),
+            discovery_selected: 0,
+            discovery_rx: None,
         }
     }
 
@@ -208,6 +217,74 @@ impl App {
 
     fn is_text_focus(&self) -> bool {
         self.focus.is_text()
+    }
+
+    fn handle_discovery_key(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
+            KeyCode::Esc => {
+                self.discovery_open = false;
+                None
+            }
+            KeyCode::Up => {
+                cycle(
+                    &mut self.discovery_selected,
+                    self.discovery_results.len(),
+                    false,
+                );
+                None
+            }
+            KeyCode::Down => {
+                cycle(
+                    &mut self.discovery_selected,
+                    self.discovery_results.len(),
+                    true,
+                );
+                None
+            }
+            KeyCode::Enter => {
+                self.apply_discovery_selection();
+                self.discovery_open = false;
+                None
+            }
+            KeyCode::Char('q') | KeyCode::Char('c')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                Some(Action::Quit)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_discovery_selection(&mut self) -> bool {
+        let Some(scanner) = self.discovery_results.get(self.discovery_selected) else {
+            return false;
+        };
+        self.device_input = scanner.base_url();
+        self.focus = Focus::Device;
+        self.log(format!(
+            "Selected {}. Press Enter in the device field to connect.",
+            scanner.name
+        ));
+        true
+    }
+
+    fn start_discovery(&mut self) {
+        if self.discovery_rx.is_some() {
+            return;
+        }
+        self.discovery_results.clear();
+        self.discovery_selected = 0;
+        let (tx, rx) = oneshot::channel();
+        self.discovery_rx = Some(rx);
+        self.log("Searching passively for eSCL scanners (5s, no device contacted)...");
+        tokio::spawn(async move {
+            let result =
+                match tokio::task::spawn_blocking(|| discover(Duration::from_secs(5))).await {
+                    Ok(result) => result.map_err(anyhow::Error::from),
+                    Err(error) => Err(anyhow::anyhow!("discovery task failed: {error}")),
+                };
+            let _ = tx.send(result);
+        });
     }
 
     fn handle_popup_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -249,6 +326,10 @@ impl App {
             return None;
         }
 
+        if self.discovery_open {
+            return self.handle_discovery_key(key);
+        }
+
         if self.popup.is_some() {
             return self.handle_popup_key(key);
         }
@@ -261,6 +342,7 @@ impl App {
             return match key.code {
                 KeyCode::Char('s') | KeyCode::Char('S') => Some(Action::StartScan),
                 KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RefreshStatus),
+                KeyCode::Char('d') | KeyCode::Char('D') => Some(Action::Discover),
                 KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('c') => Some(Action::Quit),
                 _ => None,
             };
@@ -679,6 +761,7 @@ async fn event_loop(
 ) -> Result<()> {
     loop {
         terminal.draw(|frame| draw(frame, app))?;
+        poll_discovery(app);
         drain_scan_events(app);
 
         let mut action = None;
@@ -714,6 +797,10 @@ async fn event_loop(
             Some(Action::DiscardPages) => {
                 app.discard_buffered_pages();
                 app.log("Pages discarded.");
+            }
+            Some(Action::Discover) => {
+                app.discovery_open = true;
+                app.start_discovery();
             }
             None => {}
         }
@@ -774,6 +861,28 @@ async fn refresh_status(app: &mut App) {
         }
         Err(error) => {
             app.log(format!("Failed to read scanner status: {error}"));
+        }
+    }
+}
+
+fn poll_discovery(app: &mut App) {
+    let Some(mut rx) = app.discovery_rx.take() else {
+        return;
+    };
+    match rx.try_recv() {
+        Ok(Ok(found)) => {
+            app.log(format!("Discovery found {} scanner(s).", found.len()));
+            app.discovery_results = found;
+            app.discovery_selected = 0;
+        }
+        Ok(Err(error)) => {
+            app.log(format!("Discovery failed: {error:#}"));
+        }
+        Err(oneshot::error::TryRecvError::Empty) => {
+            app.discovery_rx = Some(rx);
+        }
+        Err(oneshot::error::TryRecvError::Closed) => {
+            app.log("Discovery stopped unexpectedly.");
         }
     }
 }
@@ -1097,7 +1206,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     );
 
     let footer = Paragraph::new(
-        "Tab: next field | Enter: connect / confirm | Left/Right: change value | Ctrl+S: scan | Ctrl+R: refresh | Esc: cancel or quit | Ctrl+Q: quit",
+        "Tab: next field | Enter: connect / confirm | Left/Right: change value | Ctrl+S: scan | Ctrl+R: refresh | Ctrl+D: discover | Esc: cancel or quit | Ctrl+Q: quit",
     )
     .alignment(Alignment::Center)
     .block(Block::default().borders(Borders::ALL));
@@ -1106,6 +1215,65 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     if let Some(popup) = &app.popup {
         draw_popup(frame, app, *popup);
     }
+
+    if app.discovery_open {
+        draw_discovery(frame, app);
+    }
+}
+
+fn visible_range(len: usize, selected: usize, max_visible: usize) -> (usize, usize) {
+    if len <= max_visible {
+        return (0, len);
+    }
+    let start = selected.min(len - max_visible);
+    (start, start + max_visible)
+}
+
+fn draw_discovery(frame: &mut ratatui::Frame, app: &App) {
+    let area = centered_rect(72, 62, frame.area());
+    frame.render_widget(ratatui::widgets::Clear, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    if app.discovery_rx.is_some() {
+        lines.push(Line::from(
+            "Searching passively (no device is contacted)...",
+        ));
+    } else if app.discovery_results.is_empty() {
+        lines.push(Line::from("No eSCL scanners found yet."));
+    } else {
+        let (start, end) = visible_range(app.discovery_results.len(), app.discovery_selected, 12);
+        for (offset, scanner) in app.discovery_results[start..end].iter().enumerate() {
+            let index = start + offset;
+            let marker = if index == app.discovery_selected {
+                "> "
+            } else {
+                "  "
+            };
+            let text = format!("{marker}{} — {}", scanner.name, scanner.base_url());
+            if index == app.discovery_selected {
+                lines.push(Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                lines.push(Line::from(text));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(
+        "Up/Down + Enter fills the device field (nothing connects yet). Esc closes.",
+    ));
+
+    let title = format!("Discovered eSCL scanners ({})", app.discovery_results.len());
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel(&title, true))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1293,6 +1461,35 @@ mod tests {
             resolve_source(SourceChoice::Platen, Some(AdfState::Loaded)),
             ScanSource::Platen
         );
+    }
+
+    #[test]
+    fn ctrl_d_opens_discovery_and_selection_fills_the_device_field() {
+        let mut app = App::new(String::new());
+        let shortcut = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.handle_key(shortcut), Some(Action::Discover));
+
+        app.discovery_open = true;
+        app.discovery_results = vec![DiscoveredScanner {
+            name: "Brother DCP-T820DW".to_owned(),
+            hostname: "BRW1234.local".to_owned(),
+            addresses: vec!["192.0.2.50".parse().expect("ip")],
+            port: 80,
+        }];
+        assert!(app.handle_key(key(KeyCode::Down)).is_none());
+        assert!(app.apply_discovery_selection());
+        assert_eq!(app.device_input, "http://192.0.2.50:80");
+
+        assert!(app.handle_key(key(KeyCode::Esc)).is_none());
+        assert!(!app.discovery_open);
+    }
+
+    #[test]
+    fn visible_range_keeps_the_selection_in_view() {
+        assert_eq!(visible_range(3, 1, 12), (0, 3));
+        assert_eq!(visible_range(30, 0, 12), (0, 12));
+        assert_eq!(visible_range(30, 29, 12), (18, 30));
+        assert_eq!(visible_range(30, 15, 12), (15, 27));
     }
 
     #[test]

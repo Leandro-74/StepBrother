@@ -29,3 +29,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another page. The scan source defaults to `auto` in the TUI (also
   available as `--source auto` in the CLI): the ADF is used when paper is
   loaded, otherwise the platen.
+- Passive mDNS discovery of eSCL scanners: the `discover` CLI command
+  and a `Ctrl+D` picker in the TUI list `_escl._tcp` advertisers without
+  contacting any device.

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -26,6 +27,14 @@ struct Cli {
 enum Command {
     /// Print local environment and build diagnostics.
     Doctor,
+
+    /// Discover eSCL scanners by listening to mDNS announcements.
+    /// Passive only: no device is contacted.
+    Discover {
+        /// Seconds to listen for announcements.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
 
     /// Show the scanner capabilities reported by the device.
     Capabilities {
@@ -178,6 +187,35 @@ async fn main() -> Result<()> {
             println!("stage: M0 (eSCL proof of concept)");
             println!("os: {}", std::env::consts::OS);
             println!("arch: {}", std::env::consts::ARCH);
+        }
+        Some(Command::Discover { timeout }) => {
+            if timeout == 0 {
+                bail!("timeout must be greater than 0");
+            }
+            println!(
+                "Listening for eSCL scanners for {timeout}s (passive mDNS; no device will be contacted)..."
+            );
+            let found = tokio::task::spawn_blocking(move || {
+                stepbrother_escl::discover(Duration::from_secs(timeout))
+            })
+            .await
+            .context("discovery task failed")?
+            .context("discovery failed")?;
+
+            if found.is_empty() {
+                println!("No eSCL scanners found.");
+            } else {
+                for (index, scanner) in found.iter().enumerate() {
+                    println!(
+                        "{}. {} — {} (port {}, hostname {})",
+                        index + 1,
+                        scanner.name,
+                        scanner.base_url(),
+                        scanner.port,
+                        scanner.hostname,
+                    );
+                }
+            }
         }
         Some(Command::Capabilities { device }) => {
             let client = EsclClient::new(&device).context("invalid scanner URL")?;
