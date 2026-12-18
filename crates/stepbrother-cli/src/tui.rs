@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,10 +16,11 @@ use futures_util::StreamExt;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
+    buffer::Buffer,
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Widget, Wrap},
 };
 use ratatui_image::{
     Image, Resize,
@@ -794,10 +795,11 @@ impl App {
             return false;
         };
         let font_size = self.preview_font_size();
+        let caption = self.preview_caption();
         let Some(preview) = &mut self.preview else {
             return false;
         };
-        let guess = popup_layout(frame_area, preview.aspect, font_size).image;
+        let guess = popup_layout(frame_area, preview.aspect, font_size, &caption).image;
         if preview.prepared_for.as_ref() == Some(&(path.clone(), guess)) {
             return false;
         }
@@ -810,7 +812,7 @@ impl App {
             match decode_page(&path) {
                 Ok(image) => {
                     preview.aspect = Some((image.width(), image.height()));
-                    rect = popup_layout(frame_area, preview.aspect, font_size).image;
+                    rect = popup_layout(frame_area, preview.aspect, font_size, &caption).image;
                     if rect.width > 0 && rect.height > 0 {
                         match picker.new_protocol(image, rect, Resize::Scale(None)) {
                             Ok(protocol) => preview.protocol = Some(protocol),
@@ -823,6 +825,16 @@ impl App {
         }
         preview.prepared_for = Some((path, rect));
         true
+    }
+
+    /// Caption for the current preview page, as drawn under the image.
+    fn preview_caption(&self) -> String {
+        let page = self.preview.as_ref().map_or(0, |preview| preview.page);
+        popup_caption(
+            page,
+            self.top_batch_len(),
+            self.preview_mode == PreviewMode::Low,
+        )
     }
 
     /// Terminal cell size in pixels used for preview layout.
@@ -1000,6 +1012,9 @@ fn decode_page(path: &Path) -> Result<image::DynamicImage, String> {
 /// classic Windows console host does not answer the query either, so on
 /// Windows only terminals known to reply are queried.
 fn should_query_terminal() -> bool {
+    if is_dumb_term(std::env::var_os("TERM").as_deref()) {
+        return false;
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return false;
     }
@@ -1009,6 +1024,12 @@ fn should_query_terminal() -> bool {
     } else {
         true
     }
+}
+
+/// Whether `TERM` names a dumb terminal, which never answers the query.
+fn is_dumb_term(term: Option<&OsStr>) -> bool {
+    term.and_then(OsStr::to_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("dumb"))
 }
 
 /// Detects terminal graphics support, falling back to half-block characters.
@@ -1769,9 +1790,48 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-/// Right-pane width below which the preview caption gets two rows. The
-/// caption is 42 characters, or 52 with the low-res suffix.
-const CAPTION_WIDE_COLUMNS: u16 = 56;
+/// The caption shown under the page preview. Single source of truth for both
+/// layout (row count) and drawing.
+fn popup_caption(page: usize, total: usize, low_res: bool) -> String {
+    let mut caption = format!(
+        "Page {} of {total} | Left/Right: page | O: viewer",
+        page + 1
+    );
+    if low_res {
+        caption.push_str(" (low-res)");
+    }
+    caption
+}
+
+/// Number of rows `lines` occupy when rendered as a `Paragraph` with
+/// `Wrap { trim: true }` at `width` columns: 0 when `width` is 0, otherwise
+/// at least 1.
+///
+/// ratatui 0.29 only exposes `Paragraph::line_count` behind an unstable
+/// feature, so the paragraph is rendered into a scratch buffer with the same
+/// wrapping code and the last non-blank row is found.
+fn wrapped_rows(lines: &[&str], width: u16) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    // Each wrapped row holds at least one character, so this bounds the rows.
+    let max_rows: usize = lines.iter().map(|line| line.chars().count() + 1).sum();
+    let height = u16::try_from(max_rows).unwrap_or(u16::MAX).max(1);
+    let area = Rect::new(0, 0, width, height);
+    let mut buffer = Buffer::empty(area);
+    let text: Vec<Line> = lines.iter().map(|line| Line::from(*line)).collect();
+    Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .render(area, &mut buffer);
+    let used = (0..height)
+        .rev()
+        .find(|&y| (0..width).any(|x| buffer[(x, y)].symbol() != " "))
+        .map_or(0, |y| usize::from(y) + 1);
+    used.max(1)
+}
+
+/// Second placeholder line, shown when the page cannot be drawn inline.
+const PLACEHOLDER_HINT: &str = "Press O to open the page in your system viewer.";
 
 /// Page aspect assumed before any page has been decoded (A4 portrait).
 const DEFAULT_PAGE_ASPECT: (u32, u32) = (210, 297);
@@ -1791,11 +1851,13 @@ struct PopupLayout {
 }
 
 /// Splits the completion popup into its panes. Shared by drawing and by
-/// protocol preparation so both use the same image rectangle.
+/// protocol preparation so both use the same image rectangle. `caption` is
+/// the exact caption text; its wrapped height is reserved under the image.
 fn popup_layout(
     frame_area: Rect,
     aspect: Option<(u32, u32)>,
     font_size: (u16, u16),
+    caption: &str,
 ) -> PopupLayout {
     let outer = centered_rect(62, 86, frame_area);
     let inner = Block::default().borders(Borders::ALL).inner(outer);
@@ -1812,13 +1874,11 @@ fn popup_layout(
         ..inner
     };
     let right_inner = Block::default().borders(Borders::LEFT).inner(right);
-    // The caption needs two rows when the pane is too narrow for one line.
-    let caption_rows = if right_inner.width < CAPTION_WIDE_COLUMNS {
-        2
-    } else {
-        1
-    };
-    let caption_height = right_inner.height.min(caption_rows);
+    // Reserve exactly the rows the wrapped caption needs at this width.
+    let caption_rows = wrapped_rows(&[caption], right_inner.width);
+    let caption_height = u16::try_from(caption_rows)
+        .unwrap_or(u16::MAX)
+        .min(right_inner.height);
     let avail = Rect {
         height: right_inner.height.saturating_sub(caption_height),
         ..right_inner
@@ -1871,7 +1931,8 @@ fn fit_aspect(avail: Rect, aspect: (u32, u32), font_size: (u16, u16)) -> Rect {
 
 fn draw_popup(frame: &mut ratatui::Frame, app: &App, popup: Popup) {
     let aspect = app.preview.as_ref().and_then(|preview| preview.aspect);
-    let layout = popup_layout(frame.area(), aspect, app.preview_font_size());
+    let caption = app.preview_caption();
+    let layout = popup_layout(frame.area(), aspect, app.preview_font_size(), &caption);
     frame.render_widget(ratatui::widgets::Clear, layout.outer);
 
     let in_scan = app.top_batch_len();
@@ -1909,16 +1970,16 @@ fn draw_popup(frame: &mut ratatui::Frame, app: &App, popup: Popup) {
     );
 
     if let Some(preview) = &app.preview {
-        draw_popup_preview(frame, app, preview, &layout);
+        draw_popup_preview(frame, preview, &layout, caption);
     }
 }
 
 /// Draws the attached page preview in the right pane of the popup.
 fn draw_popup_preview(
     frame: &mut ratatui::Frame,
-    app: &App,
     preview: &PreviewState,
     layout: &PopupLayout,
+    caption: String,
 ) {
     frame.render_widget(
         Block::default()
@@ -1936,12 +1997,8 @@ fn draw_popup_preview(
         } else {
             "No inline image preview in this terminal."
         };
-        let texts = [reason, "Press O to open the page in your system viewer."];
-        let width = usize::from(image_area.width.max(1));
-        let needed: usize = texts
-            .iter()
-            .map(|text| text.chars().count().div_ceil(width).max(1))
-            .sum();
+        let texts = [reason, PLACEHOLDER_HINT];
+        let needed = wrapped_rows(&texts, image_area.width);
         let height = u16::try_from(needed)
             .unwrap_or(u16::MAX)
             .min(image_area.height);
@@ -1959,14 +2016,6 @@ fn draw_popup_preview(
         );
     }
 
-    let mut caption = format!(
-        "Page {} of {} | Left/Right: page | O: viewer",
-        preview.page + 1,
-        app.top_batch_len()
-    );
-    if app.preview_mode == PreviewMode::Low {
-        caption.push_str(" (low-res)");
-    }
     frame.render_widget(
         Paragraph::new(caption)
             .alignment(Alignment::Center)
@@ -2438,7 +2487,8 @@ mod tests {
         app.show_top_batch_popup();
 
         assert!(app.prepare_preview(frame_area));
-        let prepared_area = popup_layout(frame_area, None, FALLBACK_FONT_SIZE).image;
+        let prepared_area =
+            popup_layout(frame_area, None, FALLBACK_FONT_SIZE, &one_page_caption()).image;
         assert_eq!(
             app.preview.as_ref().expect("preview").prepared_for,
             Some((app.batches[0].pages[0].clone(), prepared_area))
@@ -2463,10 +2513,81 @@ mod tests {
 
     const LAYOUT_FONT: (u16, u16) = (10, 20);
 
+    /// Caption for page 1 of a one-page scan, without the low-res suffix.
+    fn one_page_caption() -> String {
+        popup_caption(0, 1, false)
+    }
+
+    #[test]
+    fn wrapped_rows_matches_ratatui_wrapping() {
+        let caption = "Page 1 of 1 | Left/Right: page | O: viewer";
+        assert_eq!(one_page_caption(), caption);
+        assert_eq!(
+            popup_caption(2, 5, true),
+            "Page 3 of 5 | Left/Right: page | O: viewer (low-res)"
+        );
+        assert_eq!(
+            wrapped_rows(&["Could not decode this page for inline preview."], 23),
+            3
+        );
+        assert_eq!(wrapped_rows(&[PLACEHOLDER_HINT], 23), 3);
+        assert_eq!(
+            wrapped_rows(
+                &[
+                    "Could not decode this page for inline preview.",
+                    PLACEHOLDER_HINT
+                ],
+                23
+            ),
+            6
+        );
+        assert_eq!(wrapped_rows(&[caption], 23), 3);
+        assert_eq!(wrapped_rows(&[caption], 80), 1);
+        assert_eq!(wrapped_rows(&[caption], 0), 0);
+        assert_eq!(wrapped_rows(&[caption], 1), caption.replace(' ', "").len());
+    }
+
+    #[test]
+    fn popup_layout_reserves_the_wrapped_caption_on_narrow_terminals() {
+        let frame = Rect::new(0, 0, 80, 24);
+        for low_res in [false, true] {
+            let caption = popup_caption(0, 1, low_res);
+            let layout = popup_layout(frame, None, LAYOUT_FONT, &caption);
+            assert_eq!(layout.avail.width, 23, "right pane at 80x24");
+            assert_eq!(layout.caption.height, 3, "low_res: {low_res}");
+            assert_eq!(layout.caption.y, layout.avail.y + layout.avail.height);
+            assert_eq!(layout.caption.x, layout.avail.x);
+            assert_eq!(layout.caption.width, layout.avail.width);
+            for area in [layout.avail, layout.image, layout.caption] {
+                assert!(area.x >= frame.x && area.right() <= frame.right());
+                assert!(area.y >= frame.y && area.bottom() <= frame.bottom());
+            }
+            assert!(layout.image.bottom() <= layout.caption.y);
+        }
+    }
+
+    #[test]
+    fn popup_layout_uses_one_caption_row_on_wide_terminals() {
+        let frame = Rect::new(0, 0, 200, 60);
+        for low_res in [false, true] {
+            let layout = popup_layout(frame, None, LAYOUT_FONT, &popup_caption(0, 1, low_res));
+            assert_eq!(layout.caption.height, 1, "low_res: {low_res}");
+        }
+    }
+
+    #[test]
+    fn dumb_terminals_are_not_queried() {
+        assert!(is_dumb_term(Some(OsStr::new("dumb"))));
+        assert!(is_dumb_term(Some(OsStr::new("DUMB"))));
+        assert!(!is_dumb_term(Some(OsStr::new("xterm-256color"))));
+        assert!(!is_dumb_term(Some(OsStr::new(""))));
+        assert!(!is_dumb_term(None));
+    }
+
     #[test]
     fn popup_layout_fits_portrait_pages_to_the_pane_height() {
         let frame = Rect::new(0, 0, 200, 60);
-        let layout = popup_layout(frame, Some((2480, 3508)), LAYOUT_FONT);
+        let layout = popup_layout(frame, Some((2480, 3508)), LAYOUT_FONT, &one_page_caption());
         let (avail, image) = (layout.avail, layout.image);
         assert!(avail.width > 0 && avail.height > 0);
         assert_eq!(image.height, avail.height);
@@ -2482,7 +2603,7 @@ mod tests {
     #[test]
     fn popup_layout_fits_landscape_pages_to_the_pane_width() {
         let frame = Rect::new(0, 0, 200, 60);
-        let layout = popup_layout(frame, Some((3508, 2480)), LAYOUT_FONT);
+        let layout = popup_layout(frame, Some((3508, 2480)), LAYOUT_FONT, &one_page_caption());
         assert_eq!(layout.image.width, layout.avail.width);
         assert!(layout.image.height <= layout.avail.height);
         assert_eq!(layout.image.y, layout.avail.y);
@@ -2493,7 +2614,8 @@ mod tests {
         for (width, height) in [(20, 8), (1, 1), (0, 0), (3, 40), (80, 2)] {
             let frame = Rect::new(0, 0, width, height);
             for aspect in [None, Some((2480, 3508)), Some((0, 0))] {
-                let layout = popup_layout(frame, aspect, LAYOUT_FONT);
+                let layout = popup_layout(frame, aspect, LAYOUT_FONT, &one_page_caption());
+                assert_eq!(layout.caption.y, layout.avail.bottom());
                 for area in [
                     layout.outer,
                     layout.options,
@@ -2530,7 +2652,13 @@ mod tests {
         assert!(preview.protocol.is_some());
         assert!(preview.error.is_none());
         assert_eq!(preview.aspect, Some((40, 60)));
-        let expected = popup_layout(frame, Some((40, 60)), FALLBACK_FONT_SIZE).image;
+        let expected = popup_layout(
+            frame,
+            Some((40, 60)),
+            FALLBACK_FONT_SIZE,
+            &one_page_caption(),
+        )
+        .image;
         assert_eq!(
             preview.prepared_for.as_ref().map(|(_, rect)| *rect),
             Some(expected)
