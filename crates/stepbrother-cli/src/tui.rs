@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -812,7 +812,7 @@ impl App {
                     preview.aspect = Some((image.width(), image.height()));
                     rect = popup_layout(frame_area, preview.aspect, font_size).image;
                     if rect.width > 0 && rect.height > 0 {
-                        match picker.new_protocol(image, rect, Resize::Fit(None)) {
+                        match picker.new_protocol(image, rect, Resize::Scale(None)) {
                             Ok(protocol) => preview.protocol = Some(protocol),
                             Err(error) => preview.error = Some(error.to_string()),
                         }
@@ -994,12 +994,18 @@ fn decode_page(path: &Path) -> Result<image::DynamicImage, String> {
 
 /// Whether it is reasonably safe to query the terminal for graphics support.
 ///
-/// The query reads terminal replies from stdin. The classic Windows console
-/// host does not answer it, which would leave a reader thread consuming key
-/// presses, so on Windows only terminals known to reply are queried.
+/// The query reads terminal replies from stdin on a helper thread. If stdin or
+/// stdout is redirected, or the terminal never replies, that thread stays
+/// blocked and consumes key presses, so both streams must be terminals. The
+/// classic Windows console host does not answer the query either, so on
+/// Windows only terminals known to reply are queried.
 fn should_query_terminal() -> bool {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return false;
+    }
     if cfg!(windows) {
-        std::env::var_os("WT_SESSION").is_some() || std::env::var_os("TERM_PROGRAM").is_some()
+        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        set("WT_SESSION") || set("TERM_PROGRAM")
     } else {
         true
     }
@@ -1026,19 +1032,35 @@ fn preview_mode_log(mode: PreviewMode) -> &'static str {
     }
 }
 
+/// Arguments for the viewer program.
+#[derive(Debug, PartialEq, Eq)]
+enum ViewerArgs {
+    /// Regular arguments, quoted by the standard library.
+    Args(Vec<OsString>),
+    /// A pre-quoted command line passed verbatim (Windows `cmd` only).
+    Raw(OsString),
+}
+
+/// Pre-quoted `cmd` arguments that open `path` with `start`.
+///
+/// Quoting the path keeps `cmd` from interpreting `&`, `^` and spaces in it;
+/// Windows paths cannot contain `"`. The empty quoted argument is the window
+/// title expected by `start`.
+fn windows_start_arg(path: &Path) -> OsString {
+    let mut arg = OsString::from("/C start \"\" \"");
+    arg.push(path.as_os_str());
+    arg.push("\"");
+    arg
+}
+
 /// Program and arguments that open `path` in the system's default viewer.
-fn viewer_command(path: &Path) -> Result<(&'static str, Vec<OsString>)> {
-    let path = path.as_os_str().to_owned();
+fn viewer_command(path: &Path) -> Result<(&'static str, ViewerArgs)> {
     if cfg!(target_os = "windows") {
-        // The empty argument is the window title expected by `start`.
-        Ok((
-            "cmd",
-            vec!["/C".into(), "start".into(), OsString::new(), path],
-        ))
+        Ok(("cmd", ViewerArgs::Raw(windows_start_arg(path))))
     } else if cfg!(target_os = "macos") {
-        Ok(("open", vec![path]))
+        Ok(("open", ViewerArgs::Args(vec![path.into()])))
     } else if cfg!(target_os = "linux") {
-        Ok(("xdg-open", vec![path]))
+        Ok(("xdg-open", ViewerArgs::Args(vec![path.into()])))
     } else {
         bail!("opening files in a viewer is not supported on this system")
     }
@@ -1047,13 +1069,34 @@ fn viewer_command(path: &Path) -> Result<(&'static str, Vec<OsString>)> {
 /// Opens `path` in the system's default viewer without waiting for it.
 fn open_in_viewer(path: &Path) -> Result<()> {
     let (program, args) = viewer_command(path)?;
-    Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    match args {
+        ViewerArgs::Args(args) => {
+            command.args(args);
+        }
+        ViewerArgs::Raw(raw) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.raw_arg(raw);
+            }
+            #[cfg(not(windows))]
+            {
+                drop(raw);
+                bail!("raw command lines are only supported on Windows");
+            }
+        }
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("failed to start {program}"))?;
+    // Reap the launcher in the background so repeated opens leave no zombies.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -1726,6 +1769,10 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
+/// Right-pane width below which the preview caption gets two rows. The
+/// caption is 42 characters, or 52 with the low-res suffix.
+const CAPTION_WIDE_COLUMNS: u16 = 56;
+
 /// Page aspect assumed before any page has been decoded (A4 portrait).
 const DEFAULT_PAGE_ASPECT: (u32, u32) = (210, 297);
 
@@ -1765,13 +1812,20 @@ fn popup_layout(
         ..inner
     };
     let right_inner = Block::default().borders(Borders::LEFT).inner(right);
+    // The caption needs two rows when the pane is too narrow for one line.
+    let caption_rows = if right_inner.width < CAPTION_WIDE_COLUMNS {
+        2
+    } else {
+        1
+    };
+    let caption_height = right_inner.height.min(caption_rows);
     let avail = Rect {
-        height: right_inner.height.saturating_sub(1),
+        height: right_inner.height.saturating_sub(caption_height),
         ..right_inner
     };
     let caption = Rect {
         y: right_inner.y.saturating_add(avail.height),
-        height: right_inner.height.min(1),
+        height: caption_height,
         ..right_inner
     };
     let image = fit_aspect(avail, aspect.unwrap_or(DEFAULT_PAGE_ASPECT), font_size);
@@ -1882,11 +1936,16 @@ fn draw_popup_preview(
         } else {
             "No inline image preview in this terminal."
         };
-        let lines = vec![
-            Line::from(reason),
-            Line::from("Press O to open the page in your system viewer."),
-        ];
-        let height = (lines.len() as u16).min(image_area.height);
+        let texts = [reason, "Press O to open the page in your system viewer."];
+        let width = usize::from(image_area.width.max(1));
+        let needed: usize = texts
+            .iter()
+            .map(|text| text.chars().count().div_ceil(width).max(1))
+            .sum();
+        let height = u16::try_from(needed)
+            .unwrap_or(u16::MAX)
+            .min(image_area.height);
+        let lines: Vec<Line> = texts.into_iter().map(Line::from).collect();
         let text_area = Rect {
             y: image_area.y + (image_area.height - height) / 2,
             height,
@@ -1909,7 +1968,9 @@ fn draw_popup_preview(
         caption.push_str(" (low-res)");
     }
     frame.render_widget(
-        Paragraph::new(caption).alignment(Alignment::Center),
+        Paragraph::new(caption)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
         layout.caption,
     );
 }
@@ -2172,6 +2233,10 @@ mod tests {
         assert_eq!(app.batches.len(), 1);
         assert!(app.popup.is_some());
         assert!(app.preview.is_some());
+        assert_eq!(
+            app.preview_page_path(),
+            Some(app.batches[0].pages[0].clone())
+        );
 
         let mut fresh = App::new(String::new());
         let (tx, rx) = mpsc::unbounded_channel::<ScanEvent>();
@@ -2223,20 +2288,47 @@ mod tests {
 
     #[test]
     fn discard_current_scan_drops_only_the_top_batch() {
+        let session = test_dir("discard");
+        let real_batch = |name: &str, count: usize| {
+            let dir = session.join(name);
+            std::fs::create_dir_all(&dir).expect("batch dir");
+            let pages: Vec<PathBuf> = (1..=count)
+                .map(|n| {
+                    let page = dir.join(format!("page-{n}.jpg"));
+                    std::fs::write(&page, test_jpeg()).expect("page");
+                    page
+                })
+                .collect();
+            PageBatch { dir, pages }
+        };
+        let first = real_batch("batch-1", 3);
+        let second = real_batch("batch-2", 2);
+        let (first_dir, first_page) = (first.dir.clone(), first.pages[0].clone());
+        let second_dir = second.dir.clone();
+
         let mut app = App::new(String::new());
-        app.batches = vec![batch("first", 3), batch("second", 2)];
+        app.session_temp = Some(session.clone());
+        app.batches = vec![first, second];
         app.show_top_batch_popup();
         app.popup = Some(Popup { selected: 3 });
         app.handle_key(key(KeyCode::Right));
         assert_eq!(app.preview.as_ref().expect("preview").page, 1);
 
         app.discard_current_scan();
+        assert!(!second_dir.exists(), "top batch folder removed");
+        assert!(
+            first_dir.exists() && first_page.exists(),
+            "earlier batch kept"
+        );
+        assert!(session.exists());
         assert_eq!(app.batches.len(), 1);
         assert_eq!(app.top_batch_len(), 3);
         assert_eq!(app.popup.expect("popup").selected, 0);
         assert_eq!(app.preview.as_ref().expect("preview reset").page, 0);
+        assert_eq!(app.preview_page_path(), Some(first_page));
 
         app.discard_current_scan();
+        assert!(!session.exists(), "session temp removed");
         assert!(app.batches.is_empty());
         assert!(app.popup.is_none());
         assert!(app.preview.is_none());
@@ -2309,20 +2401,27 @@ mod tests {
         let (program, args) = viewer_command(path).expect("supported system");
         if cfg!(target_os = "windows") {
             assert_eq!(program, "cmd");
-            let expected: Vec<OsString> = vec![
-                "/C".into(),
-                "start".into(),
-                OsString::new(),
-                "page-1.jpg".into(),
-            ];
-            assert_eq!(args, expected);
+            assert_eq!(
+                args,
+                ViewerArgs::Raw(OsString::from("/C start \"\" \"page-1.jpg\""))
+            );
         } else if cfg!(target_os = "macos") {
             assert_eq!(program, "open");
-            assert_eq!(args, vec![OsString::from("page-1.jpg")]);
+            assert_eq!(args, ViewerArgs::Args(vec![OsString::from("page-1.jpg")]));
         } else {
             assert_eq!(program, "xdg-open");
-            assert_eq!(args, vec![OsString::from("page-1.jpg")]);
+            assert_eq!(args, ViewerArgs::Args(vec![OsString::from("page-1.jpg")]));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_start_arg_quotes_cmd_metacharacters() {
+        let path = Path::new(r"C:\Users\R&D\page 1.jpg");
+        assert_eq!(
+            windows_start_arg(path),
+            OsString::from(r#"/C start "" "C:\Users\R&D\page 1.jpg""#)
+        );
     }
 
     fn halfblocks_picker() -> Picker {
@@ -2436,13 +2535,56 @@ mod tests {
             preview.prepared_for.as_ref().map(|(_, rect)| *rect),
             Some(expected)
         );
+        // The protocol area carries only the encoded size, not the position.
+        assert_eq!(
+            preview
+                .protocol
+                .as_ref()
+                .map(|protocol| (protocol.area().width, protocol.area().height)),
+            Some((expected.width, expected.height)),
+            "the image is scaled to fill its rectangle"
+        );
         assert!(!app.prepare_preview(frame), "stable after decoding");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn prepare_preview_encodes_for_graphics_protocols() {
+        let dir = test_dir("protocols");
+        let page = dir.join("page-1.jpg");
+        image::RgbImage::from_pixel(40, 60, image::Rgb([30, 30, 200]))
+            .save(&page)
+            .expect("encode jpeg");
+
+        for protocol_type in [ProtocolType::Iterm2, ProtocolType::Sixel] {
+            let mut picker = Picker::from_fontsize(FALLBACK_FONT_SIZE);
+            picker.set_protocol_type(protocol_type);
+            let mut app = App::new(String::new());
+            app.picker = Some(picker);
+            app.batches = vec![PageBatch {
+                dir: PathBuf::new(),
+                pages: vec![page.clone()],
+            }];
+            app.show_top_batch_popup();
+            assert!(app.prepare_preview(Rect::new(0, 0, 100, 30)));
+            let preview = app.preview.as_ref().expect("preview");
+            assert_eq!(preview.error, None, "{protocol_type:?}");
+            assert!(preview.protocol.is_some(), "{protocol_type:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn test_jpeg() -> Vec<u8> {
+        test_jpeg_sized(100, 200)
+    }
+
+    /// Minimal JPEG header (SOI + SOF0) declaring the given size, enough for
+    /// `jpeg_info`.
+    fn test_jpeg_sized(width: u16, height: u16) -> Vec<u8> {
+        let [h_hi, h_lo] = height.to_be_bytes();
+        let [w_hi, w_lo] = width.to_be_bytes();
         vec![
-            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 8, 0x00, 0xC8, 0x00, 0x64, 3,
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 8, h_hi, h_lo, w_hi, w_lo, 3,
         ]
     }
 
@@ -2481,25 +2623,22 @@ mod tests {
     #[test]
     fn finalize_pdf_muxes_pages_in_order() {
         let dir = test_dir("pdf");
-        let mut pages = Vec::new();
-        for n in 1..=2 {
-            let page = dir.join(format!("page-{n}.jpg"));
-            std::fs::write(&page, test_jpeg()).expect("page");
-            pages.push(page);
-        }
+        let first = dir.join("page-1.jpg");
+        std::fs::write(&first, test_jpeg_sized(111, 222)).expect("page");
+        let second = dir.join("page-2.jpg");
+        std::fs::write(&second, test_jpeg_sized(333, 444)).expect("page");
 
         let mut app = App::new(String::new());
         app.out_input = dir.display().to_string();
         // Pages from two scans are muxed in capture order.
-        let later = pages.split_off(1);
         app.batches = vec![
             PageBatch {
                 dir: PathBuf::new(),
-                pages,
+                pages: vec![first],
             },
             PageBatch {
                 dir: PathBuf::new(),
-                pages: later,
+                pages: vec![second],
             },
         ];
         app.popup = Some(Popup { selected: 1 });
@@ -2510,6 +2649,13 @@ mod tests {
         let text = String::from_utf8_lossy(&saved);
         assert!(text.starts_with("%PDF-1.4"));
         assert!(text.contains("/Count 2"));
+        let first_at = text
+            .find("/Width 111 /Height 222")
+            .expect("first page image");
+        let second_at = text
+            .find("/Width 333 /Height 444")
+            .expect("second page image");
+        assert!(first_at < second_at, "earlier batch comes first");
         assert!(app.batches.is_empty());
         assert!(app.popup.is_none());
         let _ = std::fs::remove_dir_all(&dir);
