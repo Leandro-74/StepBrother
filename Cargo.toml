@@ -40,6 +40,6 @@ stepbrother-escl = { path = "crates/stepbrother-escl" }
 thiserror = "2.0"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-toml = "0.8"
+toml = "1.2"
 tower = { version = "0.5", features = ["util"] }
 url = "2"
