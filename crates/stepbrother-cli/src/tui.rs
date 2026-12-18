@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -18,6 +20,11 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
+};
+use ratatui_image::{
+    Image, Resize,
+    picker::{Picker, ProtocolType},
+    protocol::Protocol,
 };
 use stepbrother_core::{ColorMode, ScanSettings, ScanSource};
 use stepbrother_escl::{AdfState, Capabilities, DiscoveredScanner, EsclClient, discover};
@@ -70,8 +77,11 @@ const POPUP_OPTIONS: [&str; 4] = [
     "Save as JPG",
     "Save as PDF",
     "Scan another page",
-    "Discard pages",
+    "Discard this scan",
 ];
+/// Cell size assumed when the terminal cannot report its font size.
+/// Half-block rendering only needs a rough 1:2 ratio.
+const FALLBACK_FONT_SIZE: (u16, u16) = (10, 20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -121,7 +131,8 @@ enum Action {
     SaveAsJpg,
     SaveAsPdf,
     ScanAnotherPage,
-    DiscardPages,
+    DiscardCurrentScan,
+    OpenInViewer,
     Discover,
     CyclePreset,
 }
@@ -138,6 +149,75 @@ enum ScanEvent {
 #[derive(Debug, Clone, Copy)]
 struct Popup {
     selected: usize,
+}
+
+/// Pages captured by one scan attempt, buffered in their own folder.
+#[derive(Debug, Clone, Default)]
+struct PageBatch {
+    /// Per-scan temporary folder. Empty when the batch has no folder of its own.
+    dir: PathBuf,
+    pages: Vec<PathBuf>,
+}
+
+/// How well the terminal can show scanned pages inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    /// A pixel graphics protocol (Sixel, Kitty or iTerm2).
+    High,
+    /// Unicode half-block characters.
+    Low,
+    /// No inline image; only a text placeholder.
+    Placeholder,
+}
+
+fn preview_mode_for(protocol: ProtocolType) -> PreviewMode {
+    match protocol {
+        ProtocolType::Sixel | ProtocolType::Kitty | ProtocolType::Iterm2 => PreviewMode::High,
+        ProtocolType::Halfblocks => PreviewMode::Low,
+    }
+}
+
+fn preview_mode_from_picker(picker: Option<&Picker>) -> PreviewMode {
+    picker.map_or(PreviewMode::Placeholder, |picker| {
+        preview_mode_for(picker.protocol_type())
+    })
+}
+
+/// Inline preview attached to the completion popup, showing the pages of the
+/// most recent scan. Present exactly while the popup is open for a non-empty
+/// top batch.
+struct PreviewState {
+    /// Page index within the top batch.
+    page: usize,
+    /// Encoded image for the page and area in `prepared_for`.
+    protocol: Option<Protocol>,
+    /// Page path and image area the cached protocol was built for.
+    prepared_for: Option<(PathBuf, Rect)>,
+    /// Why the current page could not be shown inline, if it failed.
+    error: Option<String>,
+    /// Pixel size of the most recently decoded page, used to lay out the
+    /// image rectangle. `None` until a page is decoded (A4 portrait assumed).
+    aspect: Option<(u32, u32)>,
+}
+
+impl PreviewState {
+    fn new(page: usize) -> Self {
+        Self {
+            page,
+            protocol: None,
+            prepared_for: None,
+            error: None,
+            aspect: None,
+        }
+    }
+
+    /// Drops the cached image. The last known aspect is kept as the layout
+    /// guess until the next decode replaces it.
+    fn invalidate(&mut self) {
+        self.protocol = None;
+        self.prepared_for = None;
+        self.error = None;
+    }
 }
 
 struct ScanJob {
@@ -164,10 +244,17 @@ struct App {
     log: Vec<String>,
     scan_rx: Option<mpsc::UnboundedReceiver<ScanEvent>>,
     cancel_flag: Option<Arc<AtomicBool>>,
-    buffered_pages: Vec<PathBuf>,
+    /// Finished scans holding pages, oldest first.
+    batches: Vec<PageBatch>,
+    /// Pages captured by the scan that is currently running.
+    current_batch: Option<PageBatch>,
+    batch_seq: u32,
     session_temp: Option<PathBuf>,
     capture_dpi: u32,
     popup: Option<Popup>,
+    picker: Option<Picker>,
+    preview_mode: PreviewMode,
+    preview: Option<PreviewState>,
     discovery_open: bool,
     discovery_results: Vec<DiscoveredScanner>,
     discovery_selected: usize,
@@ -193,10 +280,15 @@ impl App {
             log: vec!["StepBrother TUI. Type a scanner URL and press Enter to connect.".to_owned()],
             scan_rx: None,
             cancel_flag: None,
-            buffered_pages: Vec::new(),
+            batches: Vec::new(),
+            current_batch: None,
+            batch_seq: 0,
             session_temp: None,
             capture_dpi: 200,
             popup: None,
+            picker: None,
+            preview_mode: PreviewMode::Placeholder,
+            preview: None,
             discovery_open: false,
             discovery_results: Vec::new(),
             discovery_selected: 0,
@@ -356,7 +448,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Esc => Some(Action::DiscardPages),
+            KeyCode::Esc => Some(Action::DiscardCurrentScan),
             KeyCode::Up => {
                 if let Some(popup) = &mut self.popup {
                     cycle(&mut popup.selected, POPUP_OPTIONS.len(), false);
@@ -373,9 +465,36 @@ impl App {
                 0 => Action::SaveAsJpg,
                 1 => Action::SaveAsPdf,
                 2 => Action::ScanAnotherPage,
-                _ => Action::DiscardPages,
+                _ => Action::DiscardCurrentScan,
             }),
+            KeyCode::Left => {
+                self.move_preview(false);
+                None
+            }
+            KeyCode::Right => {
+                self.move_preview(true);
+                None
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => Some(Action::OpenInViewer),
             _ => None,
+        }
+    }
+
+    /// Moves the preview one page, clamped to the pages of the top batch.
+    fn move_preview(&mut self, forward: bool) {
+        let len = self.top_batch_len();
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let last = len.saturating_sub(1);
+        let target = if forward {
+            (preview.page + 1).min(last)
+        } else {
+            preview.page.saturating_sub(1)
+        };
+        if target != preview.page {
+            preview.page = target;
+            preview.invalidate();
         }
     }
 
@@ -548,7 +667,7 @@ impl App {
             return;
         };
 
-        let temp_dir = match &self.session_temp {
+        let session_dir = match &self.session_temp {
             Some(dir) => dir.clone(),
             None => {
                 let dir = scan_temp_dir();
@@ -562,8 +681,22 @@ impl App {
                 dir
             }
         };
-        job.temp_dir = temp_dir;
-        job.page_offset = self.buffered_pages.len() as u32 + 1;
+        // Each scan attempt buffers into its own folder so it can be
+        // discarded on its own.
+        self.batch_seq += 1;
+        let batch_dir = session_dir.join(format!("batch-{}", self.batch_seq));
+        if let Err(error) = std::fs::create_dir_all(&batch_dir) {
+            self.log(format!(
+                "Failed to create the temporary scan folder: {error}"
+            ));
+            return;
+        }
+        self.current_batch = Some(PageBatch {
+            dir: batch_dir.clone(),
+            pages: Vec::new(),
+        });
+        job.temp_dir = batch_dir;
+        job.page_offset = 1;
 
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -586,19 +719,135 @@ impl App {
         }
     }
 
-    fn discard_buffered_pages(&mut self) {
+    /// Number of pages held across all finished scans.
+    fn held_page_count(&self) -> usize {
+        self.batches.iter().map(|batch| batch.pages.len()).sum()
+    }
+
+    /// Number of pages in the most recent finished scan.
+    fn top_batch_len(&self) -> usize {
+        self.batches.last().map_or(0, |batch| batch.pages.len())
+    }
+
+    /// All held pages, in capture order.
+    fn all_pages(&self) -> Vec<PathBuf> {
+        self.batches
+            .iter()
+            .flat_map(|batch| batch.pages.iter().cloned())
+            .collect()
+    }
+
+    /// Path of the page currently shown in the preview, if any.
+    fn preview_page_path(&self) -> Option<PathBuf> {
+        let preview = self.preview.as_ref()?;
+        self.batches.last()?.pages.get(preview.page).cloned()
+    }
+
+    /// Drops every held page, the session temp folder and any open dialog.
+    fn clear_all_pages(&mut self) {
         if let Some(dir) = self.session_temp.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
-        self.buffered_pages.clear();
+        self.batches.clear();
+        self.current_batch = None;
         self.popup = None;
+        self.preview = None;
+    }
+
+    /// Drops only the most recent scan and returns to the earlier ones.
+    fn discard_current_scan(&mut self) {
+        self.preview = None;
+        if let Some(batch) = self.batches.pop() {
+            remove_batch_dir(&batch.dir);
+            self.log(format!(
+                "Discarded this scan ({} page(s)).",
+                batch.pages.len()
+            ));
+        }
+        if self.batches.is_empty() {
+            self.clear_all_pages();
+        } else {
+            self.show_top_batch_popup();
+            self.log(format!(
+                "Earlier scans still held: {} page(s).",
+                self.held_page_count()
+            ));
+        }
+    }
+
+    /// Opens the completion popup for the most recent scan, with its first
+    /// page attached as the inline preview.
+    fn show_top_batch_popup(&mut self) {
+        if self.top_batch_len() == 0 {
+            self.popup = None;
+            self.preview = None;
+            return;
+        }
+        self.popup = Some(Popup { selected: 0 });
+        self.preview = Some(PreviewState::new(0));
+    }
+
+    /// Builds the inline image for the current preview page when the page
+    /// or the drawing area changed. Returns whether the cache was rebuilt.
+    fn prepare_preview(&mut self, frame_area: Rect) -> bool {
+        let Some(path) = self.preview_page_path() else {
+            return false;
+        };
+        let font_size = self.preview_font_size();
+        let Some(preview) = &mut self.preview else {
+            return false;
+        };
+        let guess = popup_layout(frame_area, preview.aspect, font_size).image;
+        if preview.prepared_for.as_ref() == Some(&(path.clone(), guess)) {
+            return false;
+        }
+
+        preview.invalidate();
+        let mut rect = guess;
+        if let Some(picker) = &self.picker {
+            // Decode first so the image rectangle follows the page's real
+            // aspect ratio; the cache key then stays stable on later frames.
+            match decode_page(&path) {
+                Ok(image) => {
+                    preview.aspect = Some((image.width(), image.height()));
+                    rect = popup_layout(frame_area, preview.aspect, font_size).image;
+                    if rect.width > 0 && rect.height > 0 {
+                        match picker.new_protocol(image, rect, Resize::Fit(None)) {
+                            Ok(protocol) => preview.protocol = Some(protocol),
+                            Err(error) => preview.error = Some(error.to_string()),
+                        }
+                    }
+                }
+                Err(error) => preview.error = Some(error),
+            }
+        }
+        preview.prepared_for = Some((path, rect));
+        true
+    }
+
+    /// Terminal cell size in pixels used for preview layout.
+    fn preview_font_size(&self) -> (u16, u16) {
+        self.picker
+            .as_ref()
+            .map_or(FALLBACK_FONT_SIZE, Picker::font_size)
+    }
+
+    fn open_preview_in_viewer(&mut self) {
+        let Some(path) = self.preview_page_path() else {
+            return;
+        };
+        match open_in_viewer(&path) {
+            Ok(()) => self.log("Opened page in system viewer."),
+            Err(error) => self.log(format!("Failed to open the system viewer: {error:#}")),
+        }
     }
 
     fn scan_another_page(&mut self) {
         self.popup = None;
+        self.preview = None;
         self.log(format!(
             "Keeping {} page(s); scanning another page.",
-            self.buffered_pages.len()
+            self.held_page_count()
         ));
     }
 
@@ -612,8 +861,9 @@ impl App {
             return;
         }
 
-        let destination = if self.buffered_pages.len() == 1 {
-            let only = &self.buffered_pages[0];
+        let pages = self.all_pages();
+        let destination = if pages.len() == 1 {
+            let only = &pages[0];
             let dest = unused_file_path(&dir, "scan", &page_extension(only));
             match std::fs::copy(only, &dest) {
                 Ok(_) => dest,
@@ -628,7 +878,7 @@ impl App {
                 self.log(format!("Failed to create {}: {error}", folder.display()));
                 return;
             }
-            for (index, page) in self.buffered_pages.iter().enumerate() {
+            for (index, page) in pages.iter().enumerate() {
                 let dest = folder.join(format!("page-{}.{}", index + 1, page_extension(page)));
                 if let Err(error) = std::fs::copy(page, &dest) {
                     self.log(format!("Failed to save {}: {error}", dest.display()));
@@ -640,10 +890,10 @@ impl App {
 
         self.log(format!(
             "Saved {} page(s) to {}",
-            self.buffered_pages.len(),
+            pages.len(),
             destination.display()
         ));
-        self.discard_buffered_pages();
+        self.clear_all_pages();
     }
 
     fn finalize_pdf(&mut self) {
@@ -657,17 +907,18 @@ impl App {
         }
 
         let dest = unused_file_path(&dir, "scan", "pdf");
+        let page_paths = self.all_pages();
         let write_result = (|| -> Result<()> {
-            if self.buffered_pages.len() == 1 {
-                let bytes = std::fs::read(&self.buffered_pages[0])?;
+            if page_paths.len() == 1 {
+                let bytes = std::fs::read(&page_paths[0])?;
                 if bytes.starts_with(b"%PDF") {
                     std::fs::write(&dest, bytes)?;
                     return Ok(());
                 }
             }
-            let mut pages = Vec::with_capacity(self.buffered_pages.len());
-            let mut buffers = Vec::with_capacity(self.buffered_pages.len());
-            for path in &self.buffered_pages {
+            let mut pages = Vec::with_capacity(page_paths.len());
+            let mut buffers = Vec::with_capacity(page_paths.len());
+            for path in &page_paths {
                 let bytes = std::fs::read(path)?;
                 let info = jpeg_info(&bytes)
                     .with_context(|| format!("{} is not a JPEG page", path.display()))?;
@@ -692,10 +943,10 @@ impl App {
             Ok(()) => {
                 self.log(format!(
                     "Saved {} page(s) to {}",
-                    self.buffered_pages.len(),
+                    page_paths.len(),
                     dest.display()
                 ));
-                self.discard_buffered_pages();
+                self.clear_all_pages();
             }
             Err(error) => {
                 self.log(format!("Failed to assemble PDF: {error:#}"));
@@ -722,6 +973,88 @@ fn scan_temp_dir() -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     std::env::temp_dir().join(format!("stepbrother-tui-{}-{nanos}", std::process::id()))
+}
+
+/// Removes a per-scan folder, ignoring errors (it may already be gone).
+fn remove_batch_dir(dir: &Path) {
+    if !dir.as_os_str().is_empty() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Decodes a buffered page image.
+fn decode_page(path: &Path) -> Result<image::DynamicImage, String> {
+    image::ImageReader::open(path)
+        .map_err(|error| error.to_string())?
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?
+        .decode()
+        .map_err(|error| error.to_string())
+}
+
+/// Whether it is reasonably safe to query the terminal for graphics support.
+///
+/// The query reads terminal replies from stdin. The classic Windows console
+/// host does not answer it, which would leave a reader thread consuming key
+/// presses, so on Windows only terminals known to reply are queried.
+fn should_query_terminal() -> bool {
+    if cfg!(windows) {
+        std::env::var_os("WT_SESSION").is_some() || std::env::var_os("TERM_PROGRAM").is_some()
+    } else {
+        true
+    }
+}
+
+/// Detects terminal graphics support, falling back to half-block characters.
+/// Never fails: an unusable terminal query only lowers the preview quality.
+fn build_picker() -> Option<Picker> {
+    if should_query_terminal() {
+        if let Ok(picker) = Picker::from_query_stdio() {
+            return Some(picker);
+        }
+    }
+    let mut picker = Picker::from_fontsize(FALLBACK_FONT_SIZE);
+    picker.set_protocol_type(ProtocolType::Halfblocks);
+    Some(picker)
+}
+
+fn preview_mode_log(mode: PreviewMode) -> &'static str {
+    match mode {
+        PreviewMode::High => "Image preview: high (terminal graphics).",
+        PreviewMode::Low => "Image preview: low (half-block characters).",
+        PreviewMode::Placeholder => "Image preview: unavailable (no terminal graphics).",
+    }
+}
+
+/// Program and arguments that open `path` in the system's default viewer.
+fn viewer_command(path: &Path) -> Result<(&'static str, Vec<OsString>)> {
+    let path = path.as_os_str().to_owned();
+    if cfg!(target_os = "windows") {
+        // The empty argument is the window title expected by `start`.
+        Ok((
+            "cmd",
+            vec!["/C".into(), "start".into(), OsString::new(), path],
+        ))
+    } else if cfg!(target_os = "macos") {
+        Ok(("open", vec![path]))
+    } else if cfg!(target_os = "linux") {
+        Ok(("xdg-open", vec![path]))
+    } else {
+        bail!("opening files in a viewer is not supported on this system")
+    }
+}
+
+/// Opens `path` in the system's default viewer without waiting for it.
+fn open_in_viewer(path: &Path) -> Result<()> {
+    let (program, args) = viewer_command(path)?;
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to start {program}"))?;
+    Ok(())
 }
 
 fn page_extension(path: &Path) -> String {
@@ -802,6 +1135,12 @@ pub(crate) async fn run(device: Option<String>) -> Result<()> {
         original_hook(info);
     }));
 
+    // The graphics query must run after entering the alternate screen and
+    // before the event loop starts reading terminal events.
+    app.picker = build_picker();
+    app.preview_mode = preview_mode_from_picker(app.picker.as_ref());
+    app.log(preview_mode_log(app.preview_mode));
+
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("failed to create terminal")?;
     let result = event_loop(&mut terminal, &mut app).await;
@@ -820,14 +1159,34 @@ async fn event_loop(
     app: &mut App,
 ) -> Result<()> {
     loop {
+        if app.popup.is_some() {
+            let size = terminal.size()?;
+            let frame_area = Rect::new(0, 0, size.width, size.height);
+            if app.prepare_preview(frame_area) {
+                // Graphics protocols may leave pixels behind that ratatui's
+                // cell diff does not know about; force a full repaint.
+                terminal.clear()?;
+            }
+        }
         terminal.draw(|frame| draw(frame, app))?;
         poll_discovery(app);
         drain_scan_events(app);
 
+        let image_was_shown = app.popup.is_some()
+            && app
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.protocol.is_some());
         let mut action = None;
         if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                action = app.handle_key(key);
+            match event::read()? {
+                Event::Key(key) => action = app.handle_key(key),
+                Event::Resize(_, _) => {
+                    if let Some(preview) = &mut app.preview {
+                        preview.invalidate();
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -837,7 +1196,7 @@ async fn event_loop(
                     app.request_cancel();
                     continue;
                 }
-                app.discard_buffered_pages();
+                app.clear_all_pages();
                 break;
             }
             Some(Action::Connect) => connect(app).await,
@@ -854,16 +1213,19 @@ async fn event_loop(
                 refresh_status(app).await;
                 app.start_scan();
             }
-            Some(Action::DiscardPages) => {
-                app.discard_buffered_pages();
-                app.log("Pages discarded.");
-            }
+            Some(Action::DiscardCurrentScan) => app.discard_current_scan(),
+            Some(Action::OpenInViewer) => app.open_preview_in_viewer(),
             Some(Action::Discover) => {
                 app.discovery_open = true;
                 app.start_discovery();
             }
             Some(Action::CyclePreset) => app.apply_next_preset(),
             None => {}
+        }
+
+        if image_was_shown && app.popup.is_none() {
+            // Remove any inline graphics left by the closed popup.
+            terminal.clear()?;
         }
 
         drain_scan_events(app);
@@ -957,16 +1319,19 @@ fn drain_scan_events(app: &mut App) {
         match rx.try_recv() {
             Ok(ScanEvent::Log(message)) => app.log(message),
             Ok(ScanEvent::PageBuffered { path }) => {
-                app.buffered_pages.push(path);
-                app.log(format!(
-                    "Captured page {} ({} buffered).",
-                    app.buffered_pages.len(),
-                    app.buffered_pages.len()
-                ));
+                let batch = app.current_batch.get_or_insert_with(PageBatch::default);
+                batch.pages.push(path);
+                let in_batch = batch.pages.len();
+                let total = app.held_page_count() + in_batch;
+                app.log(format!("Captured page {in_batch} ({total} buffered)."));
             }
             Ok(ScanEvent::Done { pages }) => {
                 app.log(format!("Batch finished: {pages} new page(s)."));
-                if app.buffered_pages.is_empty() {
+                if app
+                    .current_batch
+                    .as_ref()
+                    .is_none_or(|batch| batch.pages.is_empty())
+                {
                     app.log("The scanner returned no pages.");
                 }
                 finished = true;
@@ -993,8 +1358,13 @@ fn drain_scan_events(app: &mut App) {
         app.scan_rx = Some(rx);
     } else {
         app.finish_scan();
-        if !app.buffered_pages.is_empty() {
-            app.popup = Some(Popup { selected: 0 });
+        match app.current_batch.take() {
+            Some(batch) if !batch.pages.is_empty() => app.batches.push(batch),
+            Some(empty) => remove_batch_dir(&empty.dir),
+            None => {}
+        }
+        if !app.batches.is_empty() {
+            app.show_top_batch_popup();
         }
     }
 }
@@ -1356,14 +1726,108 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-fn draw_popup(frame: &mut ratatui::Frame, app: &App, popup: Popup) {
-    let area = centered_rect(56, 42, frame.area());
-    frame.render_widget(ratatui::widgets::Clear, area);
+/// Page aspect assumed before any page has been decoded (A4 portrait).
+const DEFAULT_PAGE_ASPECT: (u32, u32) = (210, 297);
 
-    let mut lines = vec![Line::from(format!(
-        "{} page(s) captured.",
-        app.buffered_pages.len()
-    ))];
+/// Areas of the completion popup: options on the left, a vertical separator,
+/// and the page preview on the right with a caption line under it.
+struct PopupLayout {
+    outer: Rect,
+    options: Rect,
+    /// Right pane, drawn with the separator line on its left edge.
+    right: Rect,
+    /// Space available for the page inside the right pane.
+    avail: Rect,
+    /// Aspect-correct page rectangle inside `avail`.
+    image: Rect,
+    caption: Rect,
+}
+
+/// Splits the completion popup into its panes. Shared by drawing and by
+/// protocol preparation so both use the same image rectangle.
+fn popup_layout(
+    frame_area: Rect,
+    aspect: Option<(u32, u32)>,
+    font_size: (u16, u16),
+) -> PopupLayout {
+    let outer = centered_rect(62, 86, frame_area);
+    let inner = Block::default().borders(Borders::ALL).inner(outer);
+    let options_width = (inner.width / 3)
+        .clamp(24, 36)
+        .min(inner.width.saturating_sub(12));
+    let options = Rect {
+        width: options_width,
+        ..inner
+    };
+    let right = Rect {
+        x: inner.x.saturating_add(options_width),
+        width: inner.width.saturating_sub(options_width),
+        ..inner
+    };
+    let right_inner = Block::default().borders(Borders::LEFT).inner(right);
+    let avail = Rect {
+        height: right_inner.height.saturating_sub(1),
+        ..right_inner
+    };
+    let caption = Rect {
+        y: right_inner.y.saturating_add(avail.height),
+        height: right_inner.height.min(1),
+        ..right_inner
+    };
+    let image = fit_aspect(avail, aspect.unwrap_or(DEFAULT_PAGE_ASPECT), font_size);
+    PopupLayout {
+        outer,
+        options,
+        right,
+        avail,
+        image,
+        caption,
+    }
+}
+
+/// Largest rectangle with the page's pixel aspect that fits inside `avail`,
+/// centered horizontally and anchored at the top.
+fn fit_aspect(avail: Rect, aspect: (u32, u32), font_size: (u16, u16)) -> Rect {
+    let (page_w, page_h) = (u64::from(aspect.0), u64::from(aspect.1));
+    if avail.width == 0 || avail.height == 0 || page_w == 0 || page_h == 0 {
+        return Rect {
+            width: 0,
+            height: 0,
+            ..avail
+        };
+    }
+    let font_w = u64::from(font_size.0.max(1));
+    let font_h = u64::from(font_size.1.max(1));
+    let avail_w = u64::from(avail.width) * font_w;
+    let avail_h = u64::from(avail.height) * font_h;
+    let (pixels_w, pixels_h) = if avail_w * page_h <= avail_h * page_w {
+        (avail_w, avail_w * page_h / page_w)
+    } else {
+        (avail_h * page_w / page_h, avail_h)
+    };
+    let cells_w = (pixels_w.div_ceil(font_w).max(1) as u16).min(avail.width);
+    let cells_h = (pixels_h.div_ceil(font_h).max(1) as u16).min(avail.height);
+    Rect {
+        x: avail.x + (avail.width - cells_w) / 2,
+        y: avail.y,
+        width: cells_w,
+        height: cells_h,
+    }
+}
+
+fn draw_popup(frame: &mut ratatui::Frame, app: &App, popup: Popup) {
+    let aspect = app.preview.as_ref().and_then(|preview| preview.aspect);
+    let layout = popup_layout(frame.area(), aspect, app.preview_font_size());
+    frame.render_widget(ratatui::widgets::Clear, layout.outer);
+
+    let in_scan = app.top_batch_len();
+    let earlier = app.held_page_count() - in_scan;
+    let mut lines = vec![Line::from(format!("{in_scan} page(s) in this scan."))];
+    if app.batches.len() > 1 {
+        lines.push(Line::from(format!(
+            "Earlier scans held: {earlier} page(s)."
+        )));
+    }
     for (index, option) in POPUP_OPTIONS.iter().enumerate() {
         let marker = if index == popup.selected { "> " } else { "  " };
         let text = format!("{marker}{option}");
@@ -1379,14 +1843,74 @@ fn draw_popup(frame: &mut ratatui::Frame, app: &App, popup: Popup) {
         }
     }
     lines.push(Line::from(""));
-    lines.push(Line::from("Up/Down + Enter to choose. Esc discards."));
+    lines.push(Line::from(
+        "Up/Down + Enter to choose. Esc discards this scan.",
+    ));
 
-    let title = format!("Scan finished - {} page(s)", app.buffered_pages.len());
+    let title = format!("Scan finished - {in_scan} page(s)");
+    frame.render_widget(panel(&title, true), layout.outer);
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(panel(&title, true))
-            .wrap(Wrap { trim: true }),
-        area,
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        layout.options,
+    );
+
+    if let Some(preview) = &app.preview {
+        draw_popup_preview(frame, app, preview, &layout);
+    }
+}
+
+/// Draws the attached page preview in the right pane of the popup.
+fn draw_popup_preview(
+    frame: &mut ratatui::Frame,
+    app: &App,
+    preview: &PreviewState,
+    layout: &PopupLayout,
+) {
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(Color::Yellow)),
+        layout.right,
+    );
+
+    if let Some(protocol) = &preview.protocol {
+        frame.render_widget(Image::new(protocol), layout.image);
+    } else {
+        let image_area = layout.avail;
+        let reason = if preview.error.is_some() {
+            "Could not decode this page for inline preview."
+        } else {
+            "No inline image preview in this terminal."
+        };
+        let lines = vec![
+            Line::from(reason),
+            Line::from("Press O to open the page in your system viewer."),
+        ];
+        let height = (lines.len() as u16).min(image_area.height);
+        let text_area = Rect {
+            y: image_area.y + (image_area.height - height) / 2,
+            height,
+            ..image_area
+        };
+        frame.render_widget(
+            Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            text_area,
+        );
+    }
+
+    let mut caption = format!(
+        "Page {} of {} | Left/Right: page | O: viewer",
+        preview.page + 1,
+        app.top_batch_len()
+    );
+    if app.preview_mode == PreviewMode::Low {
+        caption.push_str(" (low-res)");
+    }
+    frame.render_widget(
+        Paragraph::new(caption).alignment(Alignment::Center),
+        layout.caption,
     );
 }
 
@@ -1627,8 +2151,36 @@ mod tests {
         assert!(!app.busy());
         assert!(app.log.iter().any(|line| line.contains("page one")));
         assert!(app.log.iter().any(|line| line.contains("Batch finished")));
-        assert_eq!(app.buffered_pages.len(), 1);
+        assert_eq!(app.batches.len(), 1);
+        assert_eq!(app.batches[0].pages.len(), 1);
+        assert!(app.current_batch.is_none());
         assert!(app.popup.is_some());
+        assert_eq!(app.preview.as_ref().expect("attached preview").page, 0);
+    }
+
+    #[test]
+    fn empty_scan_reopens_the_popup_for_earlier_scans() {
+        let mut app = App::new(String::new());
+        app.batches = vec![batch("earlier", 2)];
+
+        let (tx, rx) = mpsc::unbounded_channel::<ScanEvent>();
+        app.scan_rx = Some(rx);
+        app.current_batch = Some(PageBatch::default());
+        tx.send(ScanEvent::Done { pages: 0 }).expect("send done");
+        drain_scan_events(&mut app);
+
+        assert_eq!(app.batches.len(), 1);
+        assert!(app.popup.is_some());
+        assert!(app.preview.is_some());
+
+        let mut fresh = App::new(String::new());
+        let (tx, rx) = mpsc::unbounded_channel::<ScanEvent>();
+        fresh.scan_rx = Some(rx);
+        tx.send(ScanEvent::Cancelled).expect("send cancelled");
+        drain_scan_events(&mut fresh);
+        assert!(fresh.batches.is_empty());
+        assert!(fresh.popup.is_none());
+        assert!(fresh.preview.is_none());
     }
 
     #[test]
@@ -1639,10 +2191,253 @@ mod tests {
         assert!(app.handle_key(key(KeyCode::Down)).is_none());
         assert_eq!(app.popup.expect("popup").selected, 1);
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Some(Action::SaveAsPdf));
+        assert!(app.handle_key(key(KeyCode::Down)).is_none());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Action::ScanAnotherPage)
+        );
+        assert!(app.handle_key(key(KeyCode::Down)).is_none());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Action::DiscardCurrentScan)
+        );
+        assert!(app.handle_key(key(KeyCode::Down)).is_none());
+        assert_eq!(app.popup.expect("popup").selected, 0, "wraps to the top");
         assert_eq!(
             app.handle_key(key(KeyCode::Esc)),
-            Some(Action::DiscardPages)
+            Some(Action::DiscardCurrentScan)
         );
+    }
+
+    /// A batch of `count` pages under a temp folder that does not exist.
+    fn batch(name: &str, count: usize) -> PageBatch {
+        let dir = std::env::temp_dir().join(format!(
+            "stepbrother-tui-missing-{name}-{}",
+            std::process::id()
+        ));
+        let pages = (1..=count)
+            .map(|n| dir.join(format!("page-{n}.jpg")))
+            .collect();
+        PageBatch { dir, pages }
+    }
+
+    #[test]
+    fn discard_current_scan_drops_only_the_top_batch() {
+        let mut app = App::new(String::new());
+        app.batches = vec![batch("first", 3), batch("second", 2)];
+        app.show_top_batch_popup();
+        app.popup = Some(Popup { selected: 3 });
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.preview.as_ref().expect("preview").page, 1);
+
+        app.discard_current_scan();
+        assert_eq!(app.batches.len(), 1);
+        assert_eq!(app.top_batch_len(), 3);
+        assert_eq!(app.popup.expect("popup").selected, 0);
+        assert_eq!(app.preview.as_ref().expect("preview reset").page, 0);
+
+        app.discard_current_scan();
+        assert!(app.batches.is_empty());
+        assert!(app.popup.is_none());
+        assert!(app.preview.is_none());
+        assert!(app.session_temp.is_none());
+    }
+
+    #[test]
+    fn popup_preview_navigation_clamps_and_keeps_the_popup() {
+        let mut app = App::new(String::new());
+        app.batches = vec![batch("earlier", 1), batch("preview", 3)];
+        app.show_top_batch_popup();
+        app.popup = Some(Popup { selected: 2 });
+        assert_eq!(app.preview.as_ref().expect("preview").page, 0);
+        assert_eq!(
+            app.preview_page_path(),
+            Some(app.batches[1].pages[0].clone())
+        );
+
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.preview.as_ref().expect("preview").page, 0);
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Right));
+        }
+        assert_eq!(app.preview.as_ref().expect("preview").page, 2);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.preview.as_ref().expect("preview").page, 1);
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('o'))),
+            Some(Action::OpenInViewer)
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('O'))),
+            Some(Action::OpenInViewer)
+        );
+        assert_eq!(app.preview.as_ref().expect("preview").page, 1);
+        assert_eq!(app.popup.expect("popup").selected, 2);
+        assert_eq!(app.batches.len(), 2);
+        assert_eq!(app.held_page_count(), 4);
+    }
+
+    #[test]
+    fn closing_the_popup_drops_the_attached_preview() {
+        let mut app = App::new(String::new());
+        app.batches = vec![batch("another", 2)];
+        app.show_top_batch_popup();
+        app.scan_another_page();
+        assert!(app.popup.is_none());
+        assert!(app.preview.is_none());
+        assert_eq!(app.batches.len(), 1);
+
+        app.show_top_batch_popup();
+        app.clear_all_pages();
+        assert!(app.popup.is_none());
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn protocol_types_map_to_preview_modes() {
+        assert_eq!(preview_mode_for(ProtocolType::Sixel), PreviewMode::High);
+        assert_eq!(preview_mode_for(ProtocolType::Kitty), PreviewMode::High);
+        assert_eq!(preview_mode_for(ProtocolType::Iterm2), PreviewMode::High);
+        assert_eq!(preview_mode_for(ProtocolType::Halfblocks), PreviewMode::Low);
+        assert_eq!(preview_mode_from_picker(None), PreviewMode::Placeholder);
+    }
+
+    #[test]
+    fn viewer_command_matches_the_host_system() {
+        let path = Path::new("page-1.jpg");
+        let (program, args) = viewer_command(path).expect("supported system");
+        if cfg!(target_os = "windows") {
+            assert_eq!(program, "cmd");
+            let expected: Vec<OsString> = vec![
+                "/C".into(),
+                "start".into(),
+                OsString::new(),
+                "page-1.jpg".into(),
+            ];
+            assert_eq!(args, expected);
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(program, "open");
+            assert_eq!(args, vec![OsString::from("page-1.jpg")]);
+        } else {
+            assert_eq!(program, "xdg-open");
+            assert_eq!(args, vec![OsString::from("page-1.jpg")]);
+        }
+    }
+
+    fn halfblocks_picker() -> Picker {
+        let mut picker = Picker::from_fontsize(FALLBACK_FONT_SIZE);
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        picker
+    }
+
+    #[test]
+    fn prepare_preview_without_picker_or_file_uses_the_placeholder() {
+        let frame_area = Rect::new(0, 0, 120, 40);
+        let mut app = App::new(String::new());
+        app.batches = vec![batch("prepare", 1)];
+        app.show_top_batch_popup();
+
+        assert!(app.prepare_preview(frame_area));
+        let prepared_area = popup_layout(frame_area, None, FALLBACK_FONT_SIZE).image;
+        assert_eq!(
+            app.preview.as_ref().expect("preview").prepared_for,
+            Some((app.batches[0].pages[0].clone(), prepared_area))
+        );
+        let preview = app.preview.as_ref().expect("preview");
+        assert!(preview.protocol.is_none());
+        assert!(preview.error.is_none());
+        assert!(!app.prepare_preview(frame_area), "cached preparation");
+
+        app.picker = Some(halfblocks_picker());
+        app.preview.as_mut().expect("preview").invalidate();
+        assert!(app.prepare_preview(frame_area));
+        let preview = app.preview.as_ref().expect("preview");
+        assert!(preview.protocol.is_none());
+        assert!(preview.error.is_some(), "missing file is a decode error");
+        assert!(preview.aspect.is_none());
+        assert!(
+            !app.prepare_preview(frame_area),
+            "stable after a decode error"
+        );
+    }
+
+    const LAYOUT_FONT: (u16, u16) = (10, 20);
+
+    #[test]
+    fn popup_layout_fits_portrait_pages_to_the_pane_height() {
+        let frame = Rect::new(0, 0, 200, 60);
+        let layout = popup_layout(frame, Some((2480, 3508)), LAYOUT_FONT);
+        let (avail, image) = (layout.avail, layout.image);
+        assert!(avail.width > 0 && avail.height > 0);
+        assert_eq!(image.height, avail.height);
+        assert!(image.width <= avail.width);
+        assert_eq!(image.y, avail.y);
+        let left_gap = image.x - avail.x;
+        let right_gap = avail.right() - image.right();
+        assert!(left_gap.abs_diff(right_gap) <= 1, "horizontally centered");
+        assert!(layout.options.right() <= layout.right.x);
+        assert_eq!(layout.caption.y, avail.bottom());
+    }
+
+    #[test]
+    fn popup_layout_fits_landscape_pages_to_the_pane_width() {
+        let frame = Rect::new(0, 0, 200, 60);
+        let layout = popup_layout(frame, Some((3508, 2480)), LAYOUT_FONT);
+        assert_eq!(layout.image.width, layout.avail.width);
+        assert!(layout.image.height <= layout.avail.height);
+        assert_eq!(layout.image.y, layout.avail.y);
+    }
+
+    #[test]
+    fn popup_layout_survives_tiny_frames() {
+        for (width, height) in [(20, 8), (1, 1), (0, 0), (3, 40), (80, 2)] {
+            let frame = Rect::new(0, 0, width, height);
+            for aspect in [None, Some((2480, 3508)), Some((0, 0))] {
+                let layout = popup_layout(frame, aspect, LAYOUT_FONT);
+                for area in [
+                    layout.outer,
+                    layout.options,
+                    layout.right,
+                    layout.avail,
+                    layout.image,
+                    layout.caption,
+                ] {
+                    assert!(area.x >= frame.x && area.right() <= frame.right());
+                    assert!(area.y >= frame.y && area.bottom() <= frame.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_preview_decodes_a_real_jpeg() {
+        let dir = test_dir("preview");
+        let page = dir.join("page-1.jpg");
+        image::RgbImage::from_pixel(40, 60, image::Rgb([200, 30, 30]))
+            .save(&page)
+            .expect("encode jpeg");
+
+        let mut app = App::new(String::new());
+        app.picker = Some(halfblocks_picker());
+        app.batches = vec![PageBatch {
+            dir: dir.clone(),
+            pages: vec![page],
+        }];
+        app.show_top_batch_popup();
+        let frame = Rect::new(0, 0, 100, 30);
+        assert!(app.prepare_preview(frame));
+        let preview = app.preview.as_ref().expect("preview");
+        assert!(preview.protocol.is_some());
+        assert!(preview.error.is_none());
+        assert_eq!(preview.aspect, Some((40, 60)));
+        let expected = popup_layout(frame, Some((40, 60)), FALLBACK_FONT_SIZE).image;
+        assert_eq!(
+            preview.prepared_for.as_ref().map(|(_, rect)| *rect),
+            Some(expected)
+        );
+        assert!(!app.prepare_preview(frame), "stable after decoding");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_jpeg() -> Vec<u8> {
@@ -1669,13 +2464,16 @@ mod tests {
 
         let mut app = App::new(String::new());
         app.out_input = dir.display().to_string();
-        app.buffered_pages = vec![page];
+        app.batches = vec![PageBatch {
+            dir: PathBuf::new(),
+            pages: vec![page],
+        }];
         app.popup = Some(Popup { selected: 0 });
         app.finalize_jpg();
 
         let saved = dir.join("scan-1.jpg");
         assert_eq!(std::fs::read(&saved).expect("saved"), test_jpeg());
-        assert!(app.buffered_pages.is_empty());
+        assert!(app.batches.is_empty());
         assert!(app.popup.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1692,7 +2490,18 @@ mod tests {
 
         let mut app = App::new(String::new());
         app.out_input = dir.display().to_string();
-        app.buffered_pages = pages;
+        // Pages from two scans are muxed in capture order.
+        let later = pages.split_off(1);
+        app.batches = vec![
+            PageBatch {
+                dir: PathBuf::new(),
+                pages,
+            },
+            PageBatch {
+                dir: PathBuf::new(),
+                pages: later,
+            },
+        ];
         app.popup = Some(Popup { selected: 1 });
         app.capture_dpi = 200;
         app.finalize_pdf();
@@ -1701,7 +2510,7 @@ mod tests {
         let text = String::from_utf8_lossy(&saved);
         assert!(text.starts_with("%PDF-1.4"));
         assert!(text.contains("/Count 2"));
-        assert!(app.buffered_pages.is_empty());
+        assert!(app.batches.is_empty());
         assert!(app.popup.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

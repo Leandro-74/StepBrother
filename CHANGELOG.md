@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- TUI scans can be previewed before saving: the completion popup now
+  shows the captured page beside the save options — inline when the
+  terminal supports graphics (Sixel, Kitty or iTerm2), as low-resolution
+  half-block characters otherwise — with `Left`/`Right` switching pages
+  and `O` opening the current page in the system viewer.
+- Captured pages are now held per scan: discarding in the completion
+  popup drops only the most recent scan and returns to the previous
+  scan's popup, while saving combines every held scan in capture order.
+
 ## [0.1.1] - 2026-12-15
 
 ### Fixed
