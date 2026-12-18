@@ -37,6 +37,6 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path "target/release/${{ matrix.binary }}" -DestinationPath "stepbrother-$env:GITHUB_REF_NAME-${{ matrix.suffix }}"
       - name: Upload release asset
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: stepbrother-${{ github.ref_name }}-${{ matrix.suffix }}
